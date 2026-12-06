@@ -1,4 +1,4 @@
-﻿//! Starling VR: the game as an immersive OpenXR app on Meta Quest, as QuestCraft does it.
+//! Starling VR: the game as an immersive OpenXR app on Meta Quest, as QuestCraft does it.
 //!
 //! The game renders as it always does, but offscreen; each frame its picture is copied into an
 //! OpenXR swapchain and shown on a floating window (a quad layer) in front of the player. The
@@ -10,6 +10,7 @@
 #![cfg(target_os = "android")]
 #![allow(unsafe_code)]
 
+mod hands;
 mod input;
 mod math;
 
@@ -147,8 +148,15 @@ struct Run {
     panel: Option<xr::Posef>,
     window: Option<Window>,
     blit: Option<Blit>,
+    /// The controllers and the laser, over the window; None until made, or if they cannot be.
+    hands: Option<hands::Hands>,
+    hands_failed: bool,
     /// The frame begun and drawn, waiting for the game's submit to end it.
     pending: Option<xr::Time>,
+    /// Frames shown with the window and without, for the log.
+    shown: u64,
+    empty: u64,
+    reported: std::time::Instant,
 }
 
 /// The window's swapchain, the size of the game's picture.
@@ -211,7 +219,12 @@ impl Bridge {
             panel: None,
             window: None,
             blit: None,
+            hands: None,
+            hands_failed: false,
             pending: None,
+            shown: 0,
+            empty: 0,
+            reported: std::time::Instant::now(),
         })
     }
 
@@ -315,7 +328,23 @@ impl Run {
                 xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
             )
         {
-            self.panel = Some(math::panel_pose(head.pose, DISTANCE));
+            let pose = math::panel_pose(head.pose, DISTANCE);
+            log::info!(
+                "Starling VR: window placed at {:?} (head at {:?})",
+                pose.position,
+                head.pose.position
+            );
+            self.panel = Some(pose);
+        }
+        if self.reported.elapsed() >= Duration::from_secs(10) {
+            self.reported = std::time::Instant::now();
+            log::info!(
+                "Starling VR: {} frames with the window, {} without (should render {}, placed {})",
+                self.shown,
+                self.empty,
+                state.should_render,
+                self.panel.is_some()
+            );
         }
         let size = image.size();
         let panel_size = [WIDTH, WIDTH * size.height as f32 / size.width.max(1) as f32];
@@ -330,6 +359,7 @@ impl Run {
             log::debug!("Starling VR: controllers: {err}");
         }
         if !state.should_render || self.panel.is_none() {
+            self.empty += 1;
             self.stream.end(time, blend, &[])?;
             return Ok(false);
         }
@@ -349,7 +379,30 @@ impl Run {
             self.blit = Some(Blit::new(device, image, format));
         }
         if let Some(blit) = &self.blit {
-            blit.record(encoder, image, target);
+            blit.record(device, encoder, image, target, self.controls.cursor_uv);
+        }
+        if self.hands.is_none() && !self.hands_failed {
+            match pick_format(&self.session)
+                .and_then(|(raw, format)| hands::Hands::new(&self.session, device, raw, format))
+            {
+                Ok(hands) => self.hands = Some(hands),
+                Err(err) => {
+                    log::warn!("Starling VR: no controllers drawn: {err}");
+                    self.hands_failed = true;
+                }
+            }
+        }
+        if let Some(hands) = &mut self.hands
+            && let Err(err) = hands.record(
+                &self.session,
+                &self.local,
+                time,
+                device,
+                encoder,
+                &self.controls.scene,
+            )
+        {
+            log::debug!("Starling VR: controllers: {err}");
         }
         self.pending = Some(time);
         Ok(true)
@@ -364,6 +417,7 @@ impl Run {
             return self.stream.end(time, blend, &[]);
         };
         window.swapchain.release_image()?;
+        self.shown += 1;
         let Some(pose) = self.panel else {
             return self.stream.end(time, blend, &[]);
         };
@@ -388,7 +442,19 @@ impl Run {
                 width: WIDTH,
                 height,
             });
-        self.stream.end(time, blend, &[&layer])
+        let drawn = match &mut self.hands {
+            Some(hands) => hands.release()?,
+            None => false,
+        };
+        let Some(hands) = self.hands.as_ref().filter(|_| drawn) else {
+            return self.stream.end(time, blend, &[&layer]);
+        };
+        let views = hands.views();
+        let controllers = xr::CompositionLayerProjection::new()
+            .space(&self.local)
+            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+            .views(&views);
+        self.stream.end(time, blend, &[&layer, &controllers])
     }
 
     /// The window's swapchain, made again when the game's picture changes size.
@@ -401,22 +467,12 @@ impl Run {
             return Ok(());
         }
         self.window = None;
-        let formats = self.session.enumerate_swapchain_formats()?;
-        // sRGB first, so the compositor reads the colours as the game meant them.
-        let (raw, format) = [
-            (vk::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
-            (vk::Format::B8G8R8A8_SRGB, wgpu::TextureFormat::Bgra8UnormSrgb),
-            (vk::Format::R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm),
-            (vk::Format::B8G8R8A8_UNORM, wgpu::TextureFormat::Bgra8Unorm),
-        ]
-        .into_iter()
-        .find(|(raw, _)| formats.contains(&(raw.as_raw() as u32)))
-        .ok_or(xr::sys::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED)?;
+        let (raw, format) = pick_format(&self.session)?;
         let swapchain = self.session.create_swapchain(&xr::SwapchainCreateInfo {
             create_flags: xr::SwapchainCreateFlags::EMPTY,
             usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
                 | xr::SwapchainUsageFlags::SAMPLED,
-            format: raw.as_raw() as u32,
+            format: raw,
             sample_count: 1,
             width,
             height,
@@ -440,6 +496,22 @@ impl Run {
         });
         Ok(())
     }
+}
+
+/// The swapchain format, sRGB first so the compositor reads the colours as the game meant them:
+/// Vulkan's (as OpenXR names it) and wgpu's.
+fn pick_format(session: &xr::Session<xr::Vulkan>) -> xr::Result<(u32, wgpu::TextureFormat)> {
+    let formats = session.enumerate_swapchain_formats()?;
+    [
+        (vk::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
+        (vk::Format::B8G8R8A8_SRGB, wgpu::TextureFormat::Bgra8UnormSrgb),
+        (vk::Format::R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm),
+        (vk::Format::B8G8R8A8_UNORM, wgpu::TextureFormat::Bgra8Unorm),
+    ]
+    .into_iter()
+    .map(|(raw, format)| (raw.as_raw() as u32, format))
+    .find(|(raw, _)| formats.contains(raw))
+    .ok_or(xr::sys::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED)
 }
 
 /// A swapchain image as a wgpu texture the blit draws into. The runtime owns its memory.
@@ -503,13 +575,16 @@ fn wrap(
 /// game's own image cannot), turning its sRGB-encoded values linear for an sRGB window.
 struct Blit {
     staging: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    staging_view: wgpu::TextureView,
+    layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     target: wgpu::TextureFormat,
 }
 
 const BLIT: &str = r"
 @group(0) @binding(0) var picture: texture_2d<f32>;
+// The controller's cursor on the window, in pixels (z: its radius; 0 when there is none).
+@group(0) @binding(1) var<uniform> cursor: vec4<f32>;
 
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -523,7 +598,21 @@ fn vs(@builtin(vertex_index) i: u32) -> Out {
     return out;
 }
 
+// A thin grey frame: the window shows even while the game's picture is black.
 fn load(position: vec4<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(picture));
+    let edge = min(min(position.x, position.y), min(size.x - position.x, size.y - position.y));
+    if edge < 6.0 {
+        return vec4<f32>(0.5, 0.5, 0.5, 1.0);
+    }
+    // The cursor: a white dot with a dark rim, in the encoded values the picture holds.
+    let d = distance(position.xy, cursor.xy);
+    if cursor.z > 0.0 && d < cursor.z {
+        if d < cursor.z * 0.7 {
+            return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        }
+        return vec4<f32>(0.1, 0.1, 0.1, 1.0);
+    }
     return textureLoad(picture, vec2<i32>(position.xy), 0);
 }
 
@@ -564,17 +653,19 @@ impl Blit {
                     multisampled: false,
                 },
                 count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             }],
         });
         let staging_view = staging.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("xr blit"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&staging_view),
-            }],
-        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("xr blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT.into()),
@@ -618,7 +709,8 @@ impl Blit {
         });
         Self {
             staging,
-            bind_group,
+            staging_view,
+            layout,
             pipeline,
             target,
         }
@@ -632,10 +724,45 @@ impl Blit {
 
     fn record(
         &self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         image: &wgpu::Texture,
         target: &wgpu::Texture,
+        cursor: Option<[f32; 2]>,
     ) {
+        let size = image.size();
+        // About 1/90 of the window's height: easy to see from a couple of metres.
+        let cursor = cursor.map_or([0.0; 4], |uv| {
+            [
+                uv[0] * size.width as f32,
+                uv[1] * size.height as f32,
+                (size.height as f32 / 90.0).max(6.0),
+                0.0,
+            ]
+        });
+        let bytes: Vec<u8> = cursor.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        let buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("xr cursor"),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("xr blit"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.staging_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buffer.as_entire_binding(),
+                },
+            ],
+        });
         encoder.copy_texture_to_texture(
             image.as_image_copy(),
             self.staging.as_image_copy(),
@@ -659,7 +786,7 @@ impl Blit {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

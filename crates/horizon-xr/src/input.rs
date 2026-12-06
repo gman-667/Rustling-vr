@@ -84,6 +84,11 @@ pub(crate) struct Controls {
     /// The hand that points: the one whose trigger was pulled last (the right one first).
     pointing: usize,
     cursor: Option<[f64; 2]>,
+    /// What the headset draws of the controllers this frame, and the cursor on the window.
+    pub(crate) scene: crate::hands::Scene,
+    pub(crate) cursor_uv: Option<[f32; 2]>,
+    /// The events sent so far, for the log.
+    sent: u64,
     left_down: bool,
     right_down: bool,
     triggers: [bool; 2],
@@ -149,6 +154,9 @@ impl Controls {
             aim_spaces,
             pointing: 1,
             cursor: None,
+            scene: crate::hands::Scene::default(),
+            cursor_uv: None,
+            sent: 0,
             left_down: false,
             right_down: false,
             triggers: [false; 2],
@@ -208,17 +216,31 @@ impl Controls {
         }
         let mut shared = shared();
         let world = shared.world;
+        // Where the hands are, for the headset to draw them.
+        let mut hands = [None, None];
+        for (hand, space) in self.aim_spaces.iter().enumerate() {
+            if let Ok(location) = space.locate(local, time)
+                && location.location_flags.contains(
+                    xr::SpaceLocationFlags::POSITION_VALID
+                        | xr::SpaceLocationFlags::ORIENTATION_VALID,
+                )
+            {
+                hands[hand] = Some(location.pose);
+            }
+        }
+        self.scene.hands = hands;
+        self.scene.laser = None;
+        self.cursor_uv = None;
         // The pointer, on a screen: the aiming hand's ray on the window.
         let mut events = Vec::new();
         let mut on_window = None;
-        if !world
-            && let Some(panel) = panel
-            && let Ok(location) = self.aim_spaces[self.pointing].locate(local, time)
-            && location.location_flags.contains(
-                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
-            )
-            && let Some(uv) = math::hit(location.pose, panel, size)
-        {
+        if !world && let Some(aim) = hands[self.pointing] {
+            self.scene.laser = Some((self.pointing, 3.0, false));
+            if let Some(panel) = panel
+                && let Some((uv, distance)) = math::hit(aim, panel, size)
+            {
+                self.scene.laser = Some((self.pointing, distance, true));
+                self.cursor_uv = Some(uv);
             let at = [
                 f64::from(uv[0]) * f64::from(pixels[0]),
                 f64::from(uv[1]) * f64::from(pixels[1]),
@@ -230,7 +252,8 @@ impl Controls {
                 self.cursor = Some(at);
                 events.push(Pointer::Moved(at[0], at[1]));
             }
-            on_window = Some(at);
+                on_window = Some(at);
+            }
         }
         // Its trigger and grip click on the window; let go anywhere.
         let left_click = !world && self.triggers[self.pointing];
@@ -275,6 +298,10 @@ impl Controls {
             (Button::RightStick, clicks[1]),
         ];
         shared.pad = Some(XrPad { buttons, axes });
+        if !events.is_empty() && self.sent < 20 {
+            log::info!("Starling VR: pointer {events:?}");
+        }
+        self.sent += events.len() as u64;
         if shared.pointer.len() + events.len() <= POINTER_QUEUE {
             shared.pointer.append(&mut events);
         }

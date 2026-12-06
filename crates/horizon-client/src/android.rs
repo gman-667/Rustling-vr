@@ -1691,6 +1691,49 @@ pub fn main(
     finish_and_exit()
 }
 
+/// Starling VR: the controller's laser as a finger, for the screens that read only touches (the
+/// launcher, the loading screen and its first-start setup), before the game reads it as a mouse
+/// (`take_mouse_events`). The trigger pressed is the finger down where the laser points.
+pub fn vr_touches() -> Vec<winit::event::Touch> {
+    #[cfg(feature = "xr")]
+    {
+        use winit::event::{Touch, TouchPhase};
+        static FINGER: std::sync::Mutex<(bool, (f64, f64))> =
+            std::sync::Mutex::new((false, (0.0, 0.0)));
+        let mut finger = FINGER.lock().unwrap_or_else(|e| e.into_inner());
+        let touch = |phase, at: (f64, f64)| Touch {
+            device_id: winit::event::DeviceId::dummy(),
+            phase,
+            location: winit::dpi::PhysicalPosition::new(at.0, at.1),
+            force: None,
+            id: 0x5852,
+        };
+        let mut touches = Vec::new();
+        for pointer in horizon_xr::take_pointer() {
+            match pointer {
+                horizon_xr::Pointer::Moved(x, y) => {
+                    finger.1 = (x, y);
+                    if finger.0 {
+                        touches.push(touch(TouchPhase::Moved, finger.1));
+                    }
+                }
+                horizon_xr::Pointer::Left(true) if !finger.0 => {
+                    finger.0 = true;
+                    touches.push(touch(TouchPhase::Started, finger.1));
+                }
+                horizon_xr::Pointer::Left(false) if finger.0 => {
+                    finger.0 = false;
+                    touches.push(touch(TouchPhase::Ended, finger.1));
+                }
+                _ => {}
+            }
+        }
+        touches
+    }
+    #[cfg(not(feature = "xr"))]
+    Vec::new()
+}
+
 /// Starling VR (the `xr` feature): starts OpenXR before the renderer is made, so it draws for
 /// the headset's floating window. Nothing in the flat build.
 fn start_vr() {

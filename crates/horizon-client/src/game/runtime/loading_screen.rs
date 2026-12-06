@@ -1179,7 +1179,22 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                     return;
                 }
+                // Starling VR: the controller's laser taps the loading screen's buttons.
+                #[cfg(target_os = "android")]
+                if let Some(id) = loading.window.as_ref().map(|w| w.id()) {
+                    for touch in crate::android::vr_touches() {
+                        loading.window_event(event_loop, id, WindowEvent::Touch(touch));
+                    }
+                }
                 loading.about_to_wait(event_loop);
+                // The headset wants a frame every refresh (its controllers are read with each
+                // one), so the loading screen does not wait for events there.
+                if horizon_client_render::xr_bridge::active() {
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                    if let Some(window) = &loading.window {
+                        window.request_redraw();
+                    }
+                }
                 if loading.error.is_some() {
                     event_loop.exit();
                     return;

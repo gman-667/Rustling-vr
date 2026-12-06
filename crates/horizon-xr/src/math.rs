@@ -2,6 +2,19 @@
 
 use openxr::{Posef, Quaternionf, Vector3f};
 
+pub type Vec3 = Vector3f;
+
+/// `p`, given in `pose`'s own frame, in the frame `pose` is in.
+pub fn transform(pose: Posef, p: Vector3f) -> Vector3f {
+    let r = rotate(pose.orientation, p);
+    v(r.x + pose.position.x, r.y + pose.position.y, r.z + pose.position.z)
+}
+
+/// `p` in `pose`'s own frame.
+pub fn inverse_transform(pose: Posef, p: Vector3f) -> Vector3f {
+    rotate(conjugate(pose.orientation), sub(p, pose.position))
+}
+
 fn v(x: f32, y: f32, z: f32) -> Vector3f {
     Vector3f { x, y, z }
 }
@@ -64,8 +77,9 @@ pub fn panel_pose(head: Posef, distance: f32) -> Posef {
 }
 
 /// Where a controller's aim ray (`aim`, pointing down its -z) meets the window at `panel` of `size`
-/// metres: (0, 0) its top left, (1, 1) its bottom right. None when it points elsewhere.
-pub fn hit(aim: Posef, panel: Posef, size: [f32; 2]) -> Option<[f32; 2]> {
+/// metres: (0, 0) its top left, (1, 1) its bottom right, and how far along the ray. None when
+/// it points elsewhere.
+pub fn hit(aim: Posef, panel: Posef, size: [f32; 2]) -> Option<([f32; 2], f32)> {
     let into = conjugate(panel.orientation);
     let origin = rotate(into, sub(aim.position, panel.position));
     let direction = rotate(into, rotate(aim.orientation, v(0.0, 0.0, -1.0)));
@@ -80,5 +94,5 @@ pub fn hit(aim: Posef, panel: Posef, size: [f32; 2]) -> Option<[f32; 2]> {
     let x = origin.x + t * direction.x;
     let y = origin.y + t * direction.y;
     let uv = [x / size[0] + 0.5, 0.5 - y / size[1]];
-    (uv.iter().all(|c| (0.0..=1.0).contains(c))).then_some(uv)
+    (uv.iter().all(|c| (0.0..=1.0).contains(c))).then_some((uv, t))
 }

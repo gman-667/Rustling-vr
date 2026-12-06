@@ -604,6 +604,13 @@ impl ApplicationHandler for Launcher {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         crate::ha_launcher::diagnostics::heartbeat("launcher", || serde_json::json!({}));
+        // Starling VR: the controller's laser taps the launcher.
+        #[cfg(target_os = "android")]
+        for touch in crate::android::vr_touches() {
+            if let Err(error) = self.touch_event(events, touch) {
+                log::warn!("Starling VR: launcher touch: {error}");
+            }
+        }
         self.poll_gui_assets();
         if let Some(result) = self
             .diagnostic_export
