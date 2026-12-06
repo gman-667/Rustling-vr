@@ -195,6 +195,9 @@ impl Game<'_> {
         // arrived (the pointer left the window) cannot wedge the next
         // screen's quick move and clicks.
         self.reset_inventory_clicks();
+        // Starling VR: in the world the controllers are a pad; on screens, a laser pointer.
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        horizon_xr::set_world_view(capture);
         if !capture {
             self.stop_mining();
             self.studio.rmb_down = false;

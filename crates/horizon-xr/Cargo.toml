@@ -1,0 +1,24 @@
+[package]
+name = "horizon-xr"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version = "1.95"
+description = "Starling VR: the game in an OpenXR app on Meta Quest, its frames on a floating window and the controllers as a pad and a pointer"
+publish = false
+
+# Everything is Android-only: on other targets the library is empty.
+[target.'cfg(target_os = "android")'.dependencies]
+# Loads Khronos's libopenxr_loader.so, which build_apk.py --vr puts in the APK.
+openxr = { version = "0.23.0", default-features = false, features = ["loaded"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+# wgpu-hal's own version, for the raw Vulkan handles the session is made with.
+ash = "0.38"
+log = "0.4"
+# The VM and activity android-activity keeps, which the loader needs on Android.
+ndk-context = "0.1.1"
+horizon-client-render = { path = "../horizon-client-render", default-features = false }
+horizon-client-input = { path = "../horizon-client-input" }
+
+[lints]
+workspace = true

@@ -3080,6 +3080,8 @@ impl super::Adapter {
                 _phantom: PhantomData,
             })
         }
+        // Horizon's patch (Starling VR): what the OpenXR runtime needs of the device.
+        super::xr_extensions::add_device(&mut enabled_extensions);
 
         let str_pointers = enabled_extensions
             .iter()

@@ -1,0 +1,283 @@
+//! The Touch controllers: a pad for the game (both sticks, the triggers, grips and buttons) and,
+//! while a screen is open, a pointer: the aiming hand's ray on the window moves the mouse, its
+//! trigger clicks and its grip right-clicks, as QuestCraft's menus do.
+
+use std::sync::Mutex;
+
+use horizon_client_input::gamepad::{Button, android::Axes};
+use openxr as xr;
+
+use crate::math;
+
+/// The controllers as one Android pad: what `pads.key` and `pads.motion` take.
+#[derive(Clone, Debug, Default)]
+pub struct XrPad {
+    pub buttons: Vec<(Button, bool)>,
+    pub axes: Axes,
+}
+
+/// What the pointer did, in the game window's pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum Pointer {
+    Moved(f64, f64),
+    Left(bool),
+    Right(bool),
+}
+
+struct Shared {
+    pad: Option<XrPad>,
+    pointer: Vec<Pointer>,
+    /// The game is in the world with no screen open: no pointer then, the triggers are the pad's.
+    world: bool,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    pad: None,
+    pointer: Vec::new(),
+    world: false,
+});
+
+/// The most pointer events kept for a game that is not reading them.
+const POINTER_QUEUE: usize = 256;
+
+fn shared() -> std::sync::MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The controllers as a pad, once the headset has read them.
+pub fn pad() -> Option<XrPad> {
+    shared().pad.clone()
+}
+
+/// The pointer's events since the last call.
+pub fn take_pointer() -> Vec<Pointer> {
+    std::mem::take(&mut shared().pointer)
+}
+
+/// The game is in the world (`true`) or shows a screen (`false`): the pointer is for screens.
+pub fn set_world_view(world: bool) {
+    shared().world = world;
+}
+
+const PRESS: f32 = 0.6;
+const RELEASE: f32 = 0.4;
+
+fn held(value: f32, was: bool) -> bool {
+    if was { value > RELEASE } else { value > PRESS }
+}
+
+pub(crate) struct Controls {
+    set: xr::ActionSet,
+    /// Kept alive for its spaces.
+    _aim: xr::Action<xr::Posef>,
+    trigger: xr::Action<f32>,
+    squeeze: xr::Action<f32>,
+    stick: xr::Action<xr::Vector2f>,
+    stick_click: xr::Action<bool>,
+    a: xr::Action<bool>,
+    b: xr::Action<bool>,
+    x: xr::Action<bool>,
+    y: xr::Action<bool>,
+    menu: xr::Action<bool>,
+    hands: [xr::Path; 2],
+    aim_spaces: [xr::Space; 2],
+    /// The hand that points: the one whose trigger was pulled last (the right one first).
+    pointing: usize,
+    cursor: Option<[f64; 2]>,
+    left_down: bool,
+    right_down: bool,
+    triggers: [bool; 2],
+    squeezes: [bool; 2],
+}
+
+impl Controls {
+    pub(crate) fn new(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+    ) -> xr::Result<Self> {
+        let left = instance.string_to_path("/user/hand/left")?;
+        let right = instance.string_to_path("/user/hand/right")?;
+        let hands = [left, right];
+        let set = instance.create_action_set("starling", "Starling", 0)?;
+        let aim = set.create_action::<xr::Posef>("aim", "Aim", &hands)?;
+        let trigger = set.create_action::<f32>("trigger", "Trigger", &hands)?;
+        let squeeze = set.create_action::<f32>("squeeze", "Grip", &hands)?;
+        let stick = set.create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)?;
+        let stick_click = set.create_action::<bool>("thumbstick_click", "Thumbstick click", &hands)?;
+        let a = set.create_action::<bool>("a", "A", &[])?;
+        let b = set.create_action::<bool>("b", "B", &[])?;
+        let x = set.create_action::<bool>("x", "X", &[])?;
+        let y = set.create_action::<bool>("y", "Y", &[])?;
+        let menu = set.create_action::<bool>("menu", "Menu", &[])?;
+        let path = |p: &str| instance.string_to_path(p);
+        let mut bindings = Vec::new();
+        for side in ["left", "right"] {
+            let at = |input: &str| path(&format!("/user/hand/{side}/input/{input}"));
+            bindings.push(xr::Binding::new(&aim, at("aim/pose")?));
+            bindings.push(xr::Binding::new(&trigger, at("trigger/value")?));
+            bindings.push(xr::Binding::new(&squeeze, at("squeeze/value")?));
+            bindings.push(xr::Binding::new(&stick, at("thumbstick")?));
+            bindings.push(xr::Binding::new(&stick_click, at("thumbstick/click")?));
+        }
+        bindings.push(xr::Binding::new(&a, path("/user/hand/right/input/a/click")?));
+        bindings.push(xr::Binding::new(&b, path("/user/hand/right/input/b/click")?));
+        bindings.push(xr::Binding::new(&x, path("/user/hand/left/input/x/click")?));
+        bindings.push(xr::Binding::new(&y, path("/user/hand/left/input/y/click")?));
+        bindings.push(xr::Binding::new(&menu, path("/user/hand/left/input/menu/click")?));
+        instance.suggest_interaction_profile_bindings(
+            path("/interaction_profiles/oculus/touch_controller")?,
+            &bindings,
+        )?;
+        session.attach_action_sets(&[&set])?;
+        let aim_spaces = [
+            aim.create_space(session, left, xr::Posef::IDENTITY)?,
+            aim.create_space(session, right, xr::Posef::IDENTITY)?,
+        ];
+        Ok(Self {
+            set,
+            _aim: aim,
+            trigger,
+            squeeze,
+            stick,
+            stick_click,
+            a,
+            b,
+            x,
+            y,
+            menu,
+            hands,
+            aim_spaces,
+            pointing: 1,
+            cursor: None,
+            left_down: false,
+            right_down: false,
+            triggers: [false; 2],
+            squeezes: [false; 2],
+        })
+    }
+
+    /// Reads the controllers for the frame shown at `time` and hands the game its pad and pointer.
+    /// `panel` is where the window is (None before it is placed), `size` its size in metres and
+    /// `pixels` the game window's.
+    pub(crate) fn update(
+        &mut self,
+        session: &xr::Session<xr::Vulkan>,
+        local: &xr::Space,
+        time: xr::Time,
+        panel: Option<xr::Posef>,
+        size: [f32; 2],
+        pixels: [u32; 2],
+    ) -> xr::Result<()> {
+        session.sync_actions(&[xr::ActiveActionSet::new(&self.set)])?;
+        let f32_of = |action: &xr::Action<f32>, hand| {
+            action
+                .state(session, hand)
+                .map(|s| if s.is_active { s.current_state } else { 0.0 })
+        };
+        let bool_of = |action: &xr::Action<bool>, hand| {
+            action
+                .state(session, hand)
+                .map(|s| s.is_active && s.current_state)
+        };
+        let [left, right] = self.hands;
+        let trigger = [f32_of(&self.trigger, left)?, f32_of(&self.trigger, right)?];
+        let squeeze = [f32_of(&self.squeeze, left)?, f32_of(&self.squeeze, right)?];
+        let stick = [left, right].map(|hand| {
+            self.stick
+                .state(session, hand)
+                .map(|s| {
+                    if s.is_active {
+                        [s.current_state.x, s.current_state.y]
+                    } else {
+                        [0.0, 0.0]
+                    }
+                })
+                .unwrap_or([0.0, 0.0])
+        });
+        let clicks = [
+            bool_of(&self.stick_click, left)?,
+            bool_of(&self.stick_click, right)?,
+        ];
+        for hand in 0..2 {
+            let now = held(trigger[hand], self.triggers[hand]);
+            if now && !self.triggers[hand] {
+                self.pointing = hand;
+            }
+            self.triggers[hand] = now;
+            self.squeezes[hand] = held(squeeze[hand], self.squeezes[hand]);
+        }
+        let mut shared = shared();
+        let world = shared.world;
+        // The pointer, on a screen: the aiming hand's ray on the window.
+        let mut events = Vec::new();
+        let mut on_window = None;
+        if !world
+            && let Some(panel) = panel
+            && let Ok(location) = self.aim_spaces[self.pointing].locate(local, time)
+            && location.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+            && let Some(uv) = math::hit(location.pose, panel, size)
+        {
+            let at = [
+                f64::from(uv[0]) * f64::from(pixels[0]),
+                f64::from(uv[1]) * f64::from(pixels[1]),
+            ];
+            let moved = self
+                .cursor
+                .is_none_or(|c| (c[0] - at[0]).abs() >= 0.5 || (c[1] - at[1]).abs() >= 0.5);
+            if moved {
+                self.cursor = Some(at);
+                events.push(Pointer::Moved(at[0], at[1]));
+            }
+            on_window = Some(at);
+        }
+        // Its trigger and grip click on the window; let go anywhere.
+        let left_click = !world && self.triggers[self.pointing];
+        let right_click = !world && self.squeezes[self.pointing];
+        if left_click != self.left_down && (!left_click || on_window.is_some()) {
+            self.left_down = left_click;
+            events.push(Pointer::Left(left_click));
+        }
+        if right_click != self.right_down && (!right_click || on_window.is_some()) {
+            self.right_down = right_click;
+            events.push(Pointer::Right(right_click));
+        }
+        // The pad: what the pointer took is not the pad's too.
+        let pointer_hand = (!world).then_some(self.pointing);
+        let trigger_value = |hand: usize| {
+            if pointer_hand == Some(hand) {
+                0.0
+            } else {
+                trigger[hand]
+            }
+        };
+        let grip = |hand: usize| pointer_hand != Some(hand) && self.squeezes[hand];
+        let axes = Axes {
+            x: stick[0][0],
+            // Android's y axes grow downwards.
+            y: -stick[0][1],
+            z: stick[1][0],
+            rz: -stick[1][1],
+            ltrigger: trigger_value(0),
+            rtrigger: trigger_value(1),
+            ..Axes::default()
+        };
+        let buttons = vec![
+            (Button::South, bool_of(&self.a, xr::Path::NULL)?),
+            (Button::East, bool_of(&self.b, xr::Path::NULL)?),
+            (Button::West, bool_of(&self.x, xr::Path::NULL)?),
+            (Button::North, bool_of(&self.y, xr::Path::NULL)?),
+            (Button::Start, bool_of(&self.menu, xr::Path::NULL)?),
+            (Button::LeftBumper, grip(0)),
+            (Button::RightBumper, grip(1)),
+            (Button::LeftStick, clicks[0]),
+            (Button::RightStick, clicks[1]),
+        ];
+        shared.pad = Some(XrPad { buttons, axes });
+        if shared.pointer.len() + events.len() <= POINTER_QUEUE {
+            shared.pointer.append(&mut events);
+        }
+        Ok(())
+    }
+}

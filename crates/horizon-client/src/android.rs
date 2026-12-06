@@ -1121,14 +1121,36 @@ mod input {
 
     /// The active controller's device id and state, `None` before one was used.
     pub fn pad_state() -> Option<(i32, PadState)> {
-        PADS.lock().unwrap_or_else(|e| e.into_inner()).active()
+        let mut pads = PADS.lock().unwrap_or_else(|e| e.into_inner());
+        // Starling VR: the Touch controllers, read through OpenXR, are one more pad.
+        #[cfg(feature = "xr")]
+        if let Some(xr) = horizon_xr::pad() {
+            for (button, down) in xr.buttons {
+                pads.key(XR_PAD, button, down);
+            }
+            pads.motion(XR_PAD, xr.axes);
+        }
+        pads.active()
     }
+
+    /// The device id the VR controllers' pad goes by: Android's own ids are never negative.
+    #[cfg(feature = "xr")]
+    const XR_PAD: i32 = -2;
 
     /// The mouse's events since the last call; the game reads the mouse from the first.
     pub fn take_mouse_events() -> Vec<MouseEvent> {
         let mut mouse = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
         mouse.taken = true;
-        std::mem::take(&mut mouse.events)
+        #[allow(unused_mut)]
+        let mut events = std::mem::take(&mut mouse.events);
+        // Starling VR: the controller's laser on the floating window is a mouse.
+        #[cfg(feature = "xr")]
+        events.extend(horizon_xr::take_pointer().into_iter().map(|p| match p {
+            horizon_xr::Pointer::Moved(x, y) => MouseEvent::Moved(x, y),
+            horizon_xr::Pointer::Left(down) => MouseEvent::Button(MouseButton::Left, down),
+            horizon_xr::Pointer::Right(down) => MouseEvent::Button(MouseButton::Right, down),
+        }));
+        events
     }
 
     /// Whether a physical keyboard's key went down since the last call.
@@ -1624,6 +1646,7 @@ pub fn main(
         for note in notes {
             log::info!("{note}");
         }
+        start_vr();
         winit::platform::android::set_input_hook(input::hook);
         crate::ha_launcher::run(android_app(), folder);
         finish_and_exit()
@@ -1638,6 +1661,7 @@ pub fn main(
     // A chosen custom GPU driver replaces the system's libvulkan before anything loads Vulkan
     // (#470). Its report waits for the log: none runs yet.
     let _ = GPU_DRIVER_NOTES.set(load_custom_driver());
+    start_vr();
     crate::entry::set_after_log(move || {
         if let Some(driver_notes) = GPU_DRIVER_NOTES.get() {
             for (level, message) in driver_notes {
@@ -1665,6 +1689,15 @@ pub fn main(
     crate::preparer::remove_wasm_std();
     start(crate::entry::prepare());
     finish_and_exit()
+}
+
+/// Starling VR (the `xr` feature): starts OpenXR before the renderer is made, so it draws for
+/// the headset's floating window. Nothing in the flat build.
+fn start_vr() {
+    #[cfg(feature = "xr")]
+    if !horizon_xr::start() {
+        logcat(log::Level::Warn, "Starling VR: no OpenXR runtime, running flat");
+    }
 }
 
 /// The end of the game's run, normal or not. Quit leaves the activity alive, and Android starts

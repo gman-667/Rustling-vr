@@ -36,6 +36,8 @@ mod relaxed;
 mod sampler;
 mod semaphore_list;
 mod swapchain;
+// Horizon's patch (Starling VR): the OpenXR runtime's Vulkan extensions.
+pub mod xr_extensions;
 
 pub use adapter::PhysicalDeviceFeatures;
 // Starling's custom GPU driver (Android): the setter lives in `instance`.

@@ -713,6 +713,12 @@ impl ApplicationHandler for Launcher {
         } else {
             33
         };
+        // Starling VR: the headset paces the frames (xrWaitFrame) and wants every one of them.
+        let frame_ms = if horizon_client_render::xr_bridge::active() {
+            0
+        } else {
+            frame_ms
+        };
         events.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(frame_ms),
         ));

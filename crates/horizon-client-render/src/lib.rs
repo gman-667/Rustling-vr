@@ -5,6 +5,7 @@ pub mod android_display;
 pub mod android_gamepad;
 pub mod android_runtime;
 pub mod assets;
+pub mod xr_bridge;
 pub mod atlas_sources;
 pub mod audio;
 pub mod auth;

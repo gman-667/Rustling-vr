@@ -47,6 +47,9 @@ pub struct BootRenderer {
     /// frame presented, as `Renderer` does. This is the renderer that opens the device now, so a
     /// driver that dies opening it or in its first submit still sends the next start to OpenGL ES.
     start_marker: Option<std::path::PathBuf>,
+    /// Starling VR: the picture the headset's window shows, drawn instead of the window's
+    /// surface (which Android never shows an immersive app, so acquiring from it waits forever).
+    xr_image: Option<wgpu::Texture>,
 }
 
 /// What the boot screen draws with, made again when the menu bundle replaces the boot atlas.
@@ -159,6 +162,7 @@ impl BootRenderer {
             textures,
             detached: false,
             start_marker: None,
+            xr_image: None,
         })
     }
 
@@ -244,6 +248,9 @@ impl BootRenderer {
 
     /// One frame of the loading screen: the panorama behind, the batch over it.
     pub fn render(&mut self, batch: &HudBatch, yaw: f32, show_panorama: bool) -> Result<bool> {
+        if crate::xr_bridge::active() {
+            return self.render_xr(batch, yaw, show_panorama);
+        }
         // The borrow of the surface ends with the acquisition, so the arm below may resize.
         let acquired = crate::spans::startup::time("boot.acquire", || {
             self.surface
@@ -271,7 +278,63 @@ impl BootRenderer {
                 return Ok(false);
             }
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+        let target = frame.texture.clone();
+        let encoder = self.draw(&target, batch, yaw, show_panorama);
+        crate::spans::startup::time("boot.submit", || self.queue.submit([encoder.finish()]));
+        crate::spans::startup::time("boot.present", || self.queue.present(frame));
+        if let Some(marker) = self.start_marker.take() {
+            let _ = std::fs::remove_file(marker);
+        }
+        Ok(true)
+    }
+
+    /// Starling VR: one frame of the loading screen (or the launcher) for the headset's window,
+    /// into a picture of its own instead of the window's surface.
+    fn render_xr(&mut self, batch: &HudBatch, yaw: f32, show_panorama: bool) -> Result<bool> {
+        let size = wgpu::Extent3d {
+            width: self.config.width,
+            height: self.config.height,
+            depth_or_array_layers: 1,
+        };
+        let image = match &self.xr_image {
+            Some(image) if image.size() == size => image.clone(),
+            _ => {
+                let image = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Boot VR picture"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                self.xr_image = Some(image.clone());
+                image
+            }
+        };
+        let mut encoder = self.draw(&image, batch, yaw, show_panorama);
+        let xr_recorded = crate::xr_bridge::record(&self.device, &mut encoder, &image);
+        self.queue.submit([encoder.finish()]);
+        if xr_recorded {
+            crate::xr_bridge::submitted();
+        }
+        if let Some(marker) = self.start_marker.take() {
+            let _ = std::fs::remove_file(marker);
+        }
+        Ok(true)
+    }
+
+    /// The loading screen's passes into `target`, recorded and not yet submitted.
+    fn draw(
+        &mut self,
+        target: &wgpu::Texture,
+        batch: &HudBatch,
+        yaw: f32,
+        show_panorama: bool,
+    ) -> wgpu::CommandEncoder {
+        let view = target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.config.format),
             ..Default::default()
         });
@@ -338,12 +401,7 @@ impl BootRenderer {
             None,
         );
         self.uploads.finish(&encoder);
-        crate::spans::startup::time("boot.submit", || self.queue.submit([encoder.finish()]));
-        crate::spans::startup::time("boot.present", || self.queue.present(frame));
-        if let Some(marker) = self.start_marker.take() {
-            let _ = std::fs::remove_file(marker);
-        }
-        Ok(true)
+        encoder
     }
 
     /// The device and the window's format, for the world's renderer to be made on while this one

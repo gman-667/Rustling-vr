@@ -672,6 +672,8 @@ impl super::Instance {
                 _phantom: PhantomData,
             });
         }
+        // Horizon's patch (Starling VR): what the OpenXR runtime needs of the instance.
+        super::xr_extensions::add_instance(&mut extensions);
 
         let instance_layers = {
             profiling::scope!("vkEnumerateInstanceLayerProperties");

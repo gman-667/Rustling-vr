@@ -35,6 +35,8 @@ horizon-mod-package = { path = "../horizon-mod-package" }
 [features]
 default = ["audio"]
 audio = ["horizon-client/audio"]
+# Starling VR (build_apk.py --vr).
+xr = ["horizon-client/xr"]
 
 [lints]
 workspace = true

@@ -1,0 +1,665 @@
+﻿//! Starling VR: the game as an immersive OpenXR app on Meta Quest, as QuestCraft does it.
+//!
+//! The game renders as it always does, but offscreen; each frame its picture is copied into an
+//! OpenXR swapchain and shown on a floating window (a quad layer) in front of the player. The
+//! Touch controllers come back to the game as a pad and, on screens, as a mouse pointer.
+//!
+//! The Vulkan device is the game's own (wgpu's): [`start`] asks the runtime which Vulkan
+//! extensions it needs and has wgpu-hal enable them (`xr_extensions`, a Horizon patch), then the
+//! session is made from wgpu's raw handles once the renderer has its device.
+#![cfg(target_os = "android")]
+#![allow(unsafe_code)]
+
+mod input;
+mod math;
+
+use std::ffi::{CStr, CString, c_void};
+use std::path::Path;
+use std::time::Duration;
+
+use ash::vk::{self, Handle};
+use horizon_client_render::xr_bridge::{self, XrFrames};
+use openxr as xr;
+
+pub use input::{Pointer, XrPad, pad, set_world_view, take_pointer};
+
+/// How far in front of the player the window floats, and how wide it is, in metres.
+const DISTANCE: f32 = 1.6;
+const WIDTH: f32 = 1.9;
+
+/// Starts VR: loads the OpenXR runtime and sets the game's renderer up to draw for it. Call it
+/// before the renderer is made. False (and a flat game) when there is no runtime or headset.
+pub fn start() -> bool {
+    match open() {
+        Ok(opened) => {
+            log::info!("Starling VR: OpenXR is ready; the game shows on a floating window");
+            xr_bridge::install(Box::new(Bridge {
+                opened,
+                run: None,
+                failed: false,
+            }));
+            true
+        }
+        Err(err) => {
+            log::warn!("Starling VR: no OpenXR ({err}); the game stays flat");
+            false
+        }
+    }
+}
+
+struct Opened {
+    instance: xr::Instance,
+    system: xr::SystemId,
+    blend: xr::EnvironmentBlendMode,
+}
+
+fn leak_names(list: &str) -> Vec<&'static CStr> {
+    list.split_ascii_whitespace()
+        .filter_map(|name| CString::new(name).ok())
+        .map(|name| &*Box::leak(name.into_boxed_c_str()))
+        .collect()
+}
+
+fn open() -> Result<Opened, String> {
+    let context = ndk_context::android_context();
+    // SAFETY: android-activity keeps the VM and the activity for the app's life.
+    let platform = unsafe { xr::AndroidPlatformInfo::new(context.vm(), context.context()) };
+    // SAFETY: Khronos's loader, which build_apk.py --vr ships.
+    let entry = unsafe { xr::Entry::load_from(Path::new("libopenxr_loader.so"), &platform) }
+        .map_err(|e| format!("loader: {e}"))?;
+    let available = entry
+        .enumerate_extensions()
+        .map_err(|e| format!("extensions: {e}"))?;
+    if !available.khr_vulkan_enable {
+        return Err("the runtime has no XR_KHR_vulkan_enable".into());
+    }
+    let mut extensions = xr::ExtensionSet::default();
+    extensions.khr_vulkan_enable = true;
+    extensions.khr_android_create_instance = true;
+    let instance = entry
+        .create_instance(
+            &xr::ApplicationInfo {
+                application_name: "Starling",
+                application_version: 1,
+                engine_name: "Horizon",
+                engine_version: 1,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &extensions,
+            &[],
+            &platform,
+        )
+        .map_err(|e| format!("instance: {e}"))?;
+    let system = instance
+        .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+        .map_err(|e| format!("headset: {e}"))?;
+    let blend = instance
+        .enumerate_environment_blend_modes(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .map_err(|e| format!("blend modes: {e}"))?
+        .first()
+        .copied()
+        .unwrap_or(xr::EnvironmentBlendMode::OPAQUE);
+    let requirements = instance
+        .graphics_requirements::<xr::Vulkan>(system)
+        .map_err(|e| format!("Vulkan requirements: {e}"))?;
+    log::info!(
+        "Starling VR: runtime wants Vulkan {}..{}",
+        requirements.min_api_version_supported,
+        requirements.max_api_version_supported
+    );
+    let instance_extensions = leak_names(
+        &instance
+            .vulkan_legacy_instance_extensions(system)
+            .map_err(|e| format!("Vulkan instance extensions: {e}"))?,
+    );
+    let device_extensions = leak_names(
+        &instance
+            .vulkan_legacy_device_extensions(system)
+            .map_err(|e| format!("Vulkan device extensions: {e}"))?,
+    );
+    log::info!(
+        "Starling VR: Vulkan extensions {instance_extensions:?} and {device_extensions:?}"
+    );
+    wgpu::hal::vulkan::xr_extensions::set(instance_extensions, device_extensions);
+    Ok(Opened {
+        instance,
+        system,
+        blend,
+    })
+}
+
+struct Bridge {
+    opened: Opened,
+    run: Option<Run>,
+    /// The session could not be made: the game goes on without VR frames.
+    failed: bool,
+}
+
+/// A running session and what it shows.
+struct Run {
+    session: xr::Session<xr::Vulkan>,
+    waiter: xr::FrameWaiter,
+    stream: xr::FrameStream<xr::Vulkan>,
+    local: xr::Space,
+    view: xr::Space,
+    controls: input::Controls,
+    running: bool,
+    panel: Option<xr::Posef>,
+    window: Option<Window>,
+    blit: Option<Blit>,
+    /// The frame begun and drawn, waiting for the game's submit to end it.
+    pending: Option<xr::Time>,
+}
+
+/// The window's swapchain, the size of the game's picture.
+struct Window {
+    swapchain: xr::Swapchain<xr::Vulkan>,
+    images: Vec<wgpu::Texture>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+fn raw_handle<H: Handle>(handle: H) -> *const c_void {
+    handle.as_raw() as usize as *const c_void
+}
+
+impl Bridge {
+    fn session(&mut self, device: &wgpu::Device) -> Result<Run, String> {
+        let o = &self.opened;
+        // SAFETY: only the handles are read; the device outlives the session (the app's life).
+        let info = unsafe {
+            let hal = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or("the renderer is not on Vulkan")?;
+            xr::vulkan::SessionCreateInfo {
+                instance: raw_handle(hal.shared_instance().raw_instance().handle()),
+                physical_device: raw_handle(hal.raw_physical_device()),
+                device: raw_handle(hal.raw_device().handle()),
+                queue_family_index: hal.queue_family_index(),
+                queue_index: hal.queue_index(),
+            }
+        };
+        // The runtime must be asked which GPU it wants before a session; Quest has one.
+        // SAFETY: wgpu's live instance.
+        let wanted = unsafe { o.instance.vulkan_graphics_device(o.system, info.instance) }
+            .map_err(|e| format!("graphics device: {e}"))?;
+        if wanted != info.physical_device {
+            log::warn!("Starling VR: the runtime wants another GPU than the game's");
+        }
+        // SAFETY: wgpu's live handles, with the runtime's extensions enabled (xr_extensions).
+        let (session, waiter, stream) =
+            unsafe { o.instance.create_session::<xr::Vulkan>(o.system, &info) }
+                .map_err(|e| format!("session: {e}"))?;
+        let local = session
+            .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+            .map_err(|e| format!("local space: {e}"))?;
+        let view = session
+            .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+            .map_err(|e| format!("view space: {e}"))?;
+        let controls = input::Controls::new(&o.instance, &session)
+            .map_err(|e| format!("controllers: {e}"))?;
+        log::info!("Starling VR: session made");
+        Ok(Run {
+            session,
+            waiter,
+            stream,
+            local,
+            view,
+            controls,
+            running: false,
+            panel: None,
+            window: None,
+            blit: None,
+            pending: None,
+        })
+    }
+
+    /// The runtime's events: starts and stops the session as the headset says.
+    fn events(&mut self) {
+        let Some(run) = self.run.as_mut() else { return };
+        let mut buffer = xr::EventDataBuffer::new();
+        while let Ok(Some(event)) = self.opened.instance.poll_event(&mut buffer) {
+            match event {
+                xr::Event::SessionStateChanged(change) => {
+                    let state = change.state();
+                    log::info!("Starling VR: session {state:?}");
+                    match state {
+                        xr::SessionState::READY => {
+                            match run.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
+                                Ok(_) => run.running = true,
+                                Err(e) => log::warn!("Starling VR: begin: {e}"),
+                            }
+                        }
+                        xr::SessionState::STOPPING => {
+                            run.running = false;
+                            let _ = run.session.end();
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            run.running = false;
+                        }
+                        _ => {}
+                    }
+                }
+                xr::Event::ReferenceSpaceChangePending(_) => run.panel = None,
+                xr::Event::InstanceLossPending(_) => run.running = false,
+                _ => {}
+            }
+        }
+    }
+}
+
+impl XrFrames for Bridge {
+    fn record(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        image: &wgpu::Texture,
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.run.is_none() {
+            match self.session(device) {
+                Ok(run) => self.run = Some(run),
+                Err(err) => {
+                    log::error!("Starling VR: {err}; no VR frames");
+                    self.failed = true;
+                    return false;
+                }
+            }
+        }
+        self.events();
+        let blend = self.opened.blend;
+        let Some(run) = self.run.as_mut() else { return false };
+        if !run.running {
+            // Not shown: keep the game from spinning.
+            std::thread::sleep(Duration::from_millis(20));
+            return false;
+        }
+        match run.frame(device, encoder, image, blend) {
+            Ok(drawn) => drawn,
+            Err(err) => {
+                log::warn!("Starling VR: frame: {err}");
+                false
+            }
+        }
+    }
+
+    fn submitted(&mut self) {
+        let blend = self.opened.blend;
+        if let Some(run) = self.run.as_mut()
+            && let Err(err) = run.end(blend)
+        {
+            log::warn!("Starling VR: end frame: {err}");
+        }
+    }
+}
+
+impl Run {
+    /// Waits for the headset's frame, reads the controllers and copies the game's picture into
+    /// the window. True when the frame waits for [`Run::end`] after the game's submit.
+    fn frame(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        image: &wgpu::Texture,
+        blend: xr::EnvironmentBlendMode,
+    ) -> xr::Result<bool> {
+        let state = self.waiter.wait()?;
+        self.stream.begin()?;
+        let time = state.predicted_display_time;
+        if self.panel.is_none()
+            && let Ok(head) = self.view.locate(&self.local, time)
+            && head.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+        {
+            self.panel = Some(math::panel_pose(head.pose, DISTANCE));
+        }
+        let size = image.size();
+        let panel_size = [WIDTH, WIDTH * size.height as f32 / size.width.max(1) as f32];
+        if let Err(err) = self.controls.update(
+            &self.session,
+            &self.local,
+            time,
+            self.panel,
+            panel_size,
+            [size.width, size.height],
+        ) {
+            log::debug!("Starling VR: controllers: {err}");
+        }
+        if !state.should_render || self.panel.is_none() {
+            self.stream.end(time, blend, &[])?;
+            return Ok(false);
+        }
+        if let Err(err) = self.window(device, size.width, size.height) {
+            self.stream.end(time, blend, &[])?;
+            return Err(err);
+        }
+        let Some(window) = self.window.as_mut() else {
+            self.stream.end(time, blend, &[])?;
+            return Ok(false);
+        };
+        let index = window.swapchain.acquire_image()?;
+        window.swapchain.wait_image(xr::Duration::INFINITE)?;
+        let target = &window.images[index as usize];
+        let format = window.format;
+        if !self.blit.as_ref().is_some_and(|b| b.fits(image, format)) {
+            self.blit = Some(Blit::new(device, image, format));
+        }
+        if let Some(blit) = &self.blit {
+            blit.record(encoder, image, target);
+        }
+        self.pending = Some(time);
+        Ok(true)
+    }
+
+    /// Hands the drawn window to the headset, once the game has submitted its frame.
+    fn end(&mut self, blend: xr::EnvironmentBlendMode) -> xr::Result<()> {
+        let Some(time) = self.pending.take() else {
+            return Ok(());
+        };
+        let Some(window) = self.window.as_mut() else {
+            return self.stream.end(time, blend, &[]);
+        };
+        window.swapchain.release_image()?;
+        let Some(pose) = self.panel else {
+            return self.stream.end(time, blend, &[]);
+        };
+        let rect = xr::Rect2Di {
+            offset: xr::Offset2Di { x: 0, y: 0 },
+            extent: xr::Extent2Di {
+                width: window.width as i32,
+                height: window.height as i32,
+            },
+        };
+        let height = WIDTH * window.height as f32 / window.width.max(1) as f32;
+        let layer = xr::CompositionLayerQuad::new()
+            .space(&self.local)
+            .eye_visibility(xr::EyeVisibility::BOTH)
+            .sub_image(
+                xr::SwapchainSubImage::new()
+                    .swapchain(&window.swapchain)
+                    .image_rect(rect),
+            )
+            .pose(pose)
+            .size(xr::Extent2Df {
+                width: WIDTH,
+                height,
+            });
+        self.stream.end(time, blend, &[&layer])
+    }
+
+    /// The window's swapchain, made again when the game's picture changes size.
+    fn window(&mut self, device: &wgpu::Device, width: u32, height: u32) -> xr::Result<()> {
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.width == width && w.height == height)
+        {
+            return Ok(());
+        }
+        self.window = None;
+        let formats = self.session.enumerate_swapchain_formats()?;
+        // sRGB first, so the compositor reads the colours as the game meant them.
+        let (raw, format) = [
+            (vk::Format::R8G8B8A8_SRGB, wgpu::TextureFormat::Rgba8UnormSrgb),
+            (vk::Format::B8G8R8A8_SRGB, wgpu::TextureFormat::Bgra8UnormSrgb),
+            (vk::Format::R8G8B8A8_UNORM, wgpu::TextureFormat::Rgba8Unorm),
+            (vk::Format::B8G8R8A8_UNORM, wgpu::TextureFormat::Bgra8Unorm),
+        ]
+        .into_iter()
+        .find(|(raw, _)| formats.contains(&(raw.as_raw() as u32)))
+        .ok_or(xr::sys::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED)?;
+        let swapchain = self.session.create_swapchain(&xr::SwapchainCreateInfo {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::SAMPLED,
+            format: raw.as_raw() as u32,
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        })?;
+        let images = swapchain
+            .enumerate_images()?
+            .into_iter()
+            .enumerate()
+            .map(|(i, raw)| wrap(device, raw, format, width, height, i))
+            .collect();
+        log::info!("Starling VR: window {width}x{height} as {format:?}");
+        self.window = Some(Window {
+            swapchain,
+            images,
+            format,
+            width,
+            height,
+        });
+        Ok(())
+    }
+}
+
+/// A swapchain image as a wgpu texture the blit draws into. The runtime owns its memory.
+fn wrap(
+    device: &wgpu::Device,
+    raw: u64,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    index: usize,
+) -> wgpu::Texture {
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let label = format!("xr window {index}");
+    // SAFETY: the runtime's image of this session, made on this device with these properties
+    // (COLOR_ATTACHMENT | SAMPLED), and in COLOR_ATTACHMENT_OPTIMAL as OpenXR hands them over.
+    unsafe {
+        let texture = {
+            let hal = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .expect("the session is on Vulkan");
+            hal.texture_from_raw(
+                vk::Image::from_raw(raw),
+                &wgpu::hal::TextureDescriptor {
+                    label: Some(&label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::RESOURCE,
+                    memory_flags: wgpu::hal::MemoryFlags::empty(),
+                    view_formats: Vec::new(),
+                },
+                Some(Box::new(|| {})),
+                wgpu::hal::vulkan::TextureMemory::External,
+            )
+        };
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+            texture,
+            &wgpu::TextureDescriptor {
+                label: Some(&label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::TextureUses::COLOR_TARGET,
+        )
+    }
+}
+
+/// Copies the game's picture into the window: through a copy that can be read in a shader (the
+/// game's own image cannot), turning its sRGB-encoded values linear for an sRGB window.
+struct Blit {
+    staging: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+    target: wgpu::TextureFormat,
+}
+
+const BLIT: &str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+
+struct Out {
+    @builtin(position) position: vec4<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var out: Out;
+    out.position = vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+fn load(position: vec4<f32>) -> vec4<f32> {
+    return textureLoad(picture, vec2<i32>(position.xy), 0);
+}
+
+@fragment
+fn linear(in: Out) -> @location(0) vec4<f32> {
+    let c = load(in.position);
+    let low = c.rgb / 12.92;
+    let high = pow((c.rgb + 0.055) / 1.055, vec3<f32>(2.4));
+    return vec4<f32>(select(high, low, c.rgb <= vec3<f32>(0.04045)), 1.0);
+}
+
+@fragment
+fn copy(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(load(in.position).rgb, 1.0);
+}
+";
+
+impl Blit {
+    fn new(device: &wgpu::Device, image: &wgpu::Texture, target: wgpu::TextureFormat) -> Self {
+        let staging = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("xr picture"),
+            size: image.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: image.format(),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xr blit"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let staging_view = staging.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("xr blit"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&staging_view),
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("xr blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("xr blit"),
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        // The game's picture holds sRGB-encoded values in a plain format: an sRGB window would
+        // encode them twice, so they go in linear.
+        let fragment = if target.is_srgb() && !image.format().is_srgb() {
+            "linear"
+        } else {
+            "copy"
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("xr blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fragment),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            staging,
+            bind_group,
+            pipeline,
+            target,
+        }
+    }
+
+    fn fits(&self, image: &wgpu::Texture, target: wgpu::TextureFormat) -> bool {
+        self.target == target
+            && self.staging.size() == image.size()
+            && self.staging.format() == image.format()
+    }
+
+    fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        image: &wgpu::Texture,
+        target: &wgpu::Texture,
+    ) {
+        encoder.copy_texture_to_texture(
+            image.as_image_copy(),
+            self.staging.as_image_copy(),
+            image.size(),
+        );
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("xr blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}

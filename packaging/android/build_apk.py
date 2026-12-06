@@ -42,7 +42,15 @@ LABEL = "Starling"
 # StarlingPreview) and its own sign-in and game files. Preview is what starling-client/starling's
 # CI builds, signed with that repository's test key: the release key stays out of it.
 DEV_SUFFIX = ".dev"
-VARIANTS = {"dev": (DEV_SUFFIX, " Dev"), "preview": (".preview", " Preview")}
+VARIANTS = {"dev": (DEV_SUFFIX, " Dev"), "preview": (".preview", " Preview"), "vr": (".vr", " VR")}
+# Starling VR (--vr): Khronos's OpenXR loader for Android, which finds the headset's runtime (Meta's on
+# Quest). Fetched once from Maven Central, checked against its SHA-256, kept in the build cache.
+OPENXR_LOADER_VERSION = "1.1.65"
+OPENXR_LOADER_URL = (
+    "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/"
+    f"{OPENXR_LOADER_VERSION}/openxr_loader_for_android-{OPENXR_LOADER_VERSION}.aar"
+)
+OPENXR_LOADER_SHA256 = "a298c326085b09181c85235fb04d37510939bd30938ed4322c093c09780e8643"
 VERSION_NAME = "0.9.0"
 VERSION_CODE = 14
 MIN_SDK = 26  # AAudio (cpal)
@@ -164,7 +172,7 @@ def emutls_shared(ndk, abi):
     return path
 
 
-def build_library(profile, ndk, sdk, abi=ABI, packages=("horizon-android",)):
+def build_library(profile, ndk, sdk, abi=ABI, packages=("horizon-android",), features=()):
     env = dict(os.environ, ANDROID_NDK_HOME=str(ndk), ANDROID_HOME=str(sdk))
     # Preserve source identity in local diagnostic reports, including source builds.
     try:
@@ -201,8 +209,65 @@ def build_library(profile, ndk, sdk, abi=ABI, packages=("horizon-android",)):
         # More packages than the game only for native mod libraries (tools/android_native_sdk.py `mods`), built
         # beside it with the same features and flags, so the game's crates are the ones the APK ships.
         "build", BUILD_STD, "--profile", profile, *(flag for p in packages for flag in ("-p", p)),
+        *(["--features", ",".join(features)] if features else []),
         cwd=ROOT, env=env,
     )
+
+
+def openxr_loader(out, abi=ABI):
+    """libopenxr_loader.so for `abi`, from Khronos's Android loader package (OPENXR_LOADER_URL)."""
+    import hashlib
+    import urllib.request
+    cache = out / "cache" / "openxr"
+    cache.mkdir(parents=True, exist_ok=True)
+    aar = cache / f"openxr_loader_for_android-{OPENXR_LOADER_VERSION}.aar"
+    if not aar.is_file() or hashlib.sha256(aar.read_bytes()).hexdigest() != OPENXR_LOADER_SHA256:
+        print(f"build_apk: fetching the OpenXR loader {OPENXR_LOADER_VERSION}")
+        data = urllib.request.urlopen(OPENXR_LOADER_URL).read()
+        if hashlib.sha256(data).hexdigest() != OPENXR_LOADER_SHA256:
+            sys.exit("build_apk: the OpenXR loader's checksum does not match OPENXR_LOADER_SHA256")
+        aar.write_bytes(data)
+    target = cache / abi / "libopenxr_loader.so"
+    target.parent.mkdir(exist_ok=True)
+    with zipfile.ZipFile(aar) as z:
+        target.write_bytes(z.read(f"jni/{abi}/libopenxr_loader.so"))
+    return target
+
+
+def vr_manifest(manifest):
+    """The manifest of Starling VR: the game's activity is the headset's immersive app (Meta's
+    com.oculus.intent.category.VR), started by the launcher's 2D activity as it starts the game on a
+    phone; head tracking is used, never required."""
+    manifest = manifest.replace(
+        '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />',
+        '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n'
+        '    <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" '
+        'android:required="false" />',
+    )
+    game = 'android:name="io.github.juanluci.starling.GameActivity"'
+    if game not in manifest:
+        sys.exit("build_apk: the manifest has no GameActivity for --vr")
+    manifest = manifest.replace(
+        game + '\n            android:exported="true"\n            android:launchMode="singleTask"\n'
+        '            android:screenOrientation="sensorLandscape"\n',
+        game + '\n            android:exported="true"\n            android:launchMode="singleTask"\n',
+    )
+    manifest = manifest.replace(
+        '<meta-data android:name="android.app.func_name" android:value="starling_on_create" />\n',
+        '<meta-data android:name="android.app.func_name" android:value="starling_on_create" />\n'
+        '            <intent-filter>\n'
+        '                <action android:name="android.intent.action.MAIN" />\n'
+        '                <category android:name="com.oculus.intent.category.VR" />\n'
+        '            </intent-filter>\n',
+    )
+    manifest = manifest.replace(
+        '    </application>',
+        '        <meta-data android:name="com.oculus.supportedDevices" '
+        'android:value="quest2|questpro|quest3|quest3s" />\n    </application>',
+    )
+    if "com.oculus.intent.category.VR" not in manifest or "sensorLandscape" in manifest.split(game, 1)[1].split("</activity>", 1)[0]:
+        sys.exit("build_apk: the manifest did not take Starling VR's changes")
+    return manifest
 
 
 def build_launchers(ndk, out, abi=ABI):
@@ -370,6 +435,8 @@ def link_resources(aapt2, android_jar, out, assets, variant, abi=ABI):
     application_id = APPLICATION_ID + suffix
     label = LABEL + label_suffix
     manifest = manifest.replace("@APPLICATION_ID@", application_id).replace("@LABEL@", label)
+    if variant == "vr":
+        manifest = vr_manifest(manifest)
     if abi != ABI:
         # Additional architectures may expose GLES only. Validate actual GPU limits.
         manifest = manifest.replace('android:version="0x400003" android:required="true"',
@@ -521,6 +588,10 @@ def main():
         "--preview", action="store_true",
         help=f"Starling Preview ({APPLICATION_ID}{VARIANTS['preview'][0]}), the organisation's CI build",
     )
+    parser.add_argument(
+        "--vr", action="store_true",
+        help=f"Starling VR ({APPLICATION_ID}{VARIANTS['vr'][0]}): the game in an OpenXR app for Meta Quest",
+    )
     parser.add_argument("--abi", choices=TARGETS, default=ABI, help="Android ABI (default: arm64-v8a)")
     args = parser.parse_args()
     triple, _, _ = TARGETS[args.abi]
@@ -534,7 +605,8 @@ def main():
             sys.exit(f"build_apk: missing {path}")
 
     if not args.no_build:
-        build_library(args.profile, ndk, sdk, args.abi)
+        features = ["horizon-android/xr"] if args.vr else []
+        build_library(args.profile, ndk, sdk, args.abi, features=features)
     profile_dir = "debug" if args.profile == "dev" else args.profile
     built = ROOT / "target" / triple / profile_dir / f"lib{LIBRARY}.so"
     if not built.is_file():
@@ -559,7 +631,7 @@ def main():
         # builds (--library-only) don't need one.
         shutil.copyfile(built, out / f"lib{LIBRARY}-symbols.so")
 
-    variant = "dev" if args.dev else "preview" if args.preview else None
+    variant = "vr" if args.vr else "dev" if args.dev else "preview" if args.preview else None
     link_resources(
         tool(build_tools, "aapt2"), android_jar, out, assets(out, args.abi), variant, args.abi
     )
@@ -568,6 +640,8 @@ def main():
     # Custom GPU drivers (libadrenotools): arm64-v8a only, beside the launchers.
     libraries.update(build_adrenotools(ndk, out, args.abi))
     libraries[library.name] = library
+    if args.vr:
+        libraries["libopenxr_loader.so"] = openxr_loader(out, args.abi)
     libraries.update(rust_dylibs(ndk, built, out))
     if rust_dylib_build():
         if "libemutls.so" not in libraries:

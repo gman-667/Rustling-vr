@@ -2986,6 +2986,9 @@ impl Renderer {
         // (as an offscreen renderer never would).
         // So is one made on the loading screen's device, whose surface the loading screen keeps
         // drawing on until the handover (`adopt_surface`).
+        // Starling VR: a headset takes the frames (`xr_bridge`), drawn offscreen as for a hidden
+        // window; the window itself shows nothing.
+        let offscreen = offscreen || crate::xr_bridge::active();
         let waits_for_window = !offscreen
             && (boot.is_some()
                 || previous
@@ -3036,6 +3039,8 @@ impl Renderer {
                 }
             },
         };
+        // Offscreen (Starling VR's headset) keeps no window surface, the loading screen's included.
+        let surface = if offscreen { None } else { surface };
         // Computed once: the sprite arrays, the shaders' constants and the
         // shader pack atlas all cut the sprites by it.
         let split = check_layers(&adapter, layers)?;
@@ -12527,6 +12532,12 @@ impl Renderer {
             }
             (None, _) => {}
         }
+        // Starling VR: the finished frame into the headset's view, in this encoder.
+        let xr_recorded = surface_frame.is_none()
+            && self
+                .offscreen
+                .as_ref()
+                .is_some_and(|image| crate::xr_bridge::record(&self.device, &mut encoder, image));
         // With HDR on, a full-frame screenshot gets an HDR10 copy beside it.
         let hdr_readback = readback
             .as_ref()
@@ -12558,6 +12569,8 @@ impl Renderer {
             && self.hdr_marker.is_none()
             // The frame that removes the start's marker presents here (below).
             && self.start_marker.is_none()
+            // The headset's frame ends once its copy is on the queue, here.
+            && !xr_recorded
             && (surface_frame.is_none() || self.config.present_mode != wgpu::PresentMode::Fifo)
         {
             let offscreen = surface_frame.is_none();
@@ -12605,6 +12618,9 @@ impl Renderer {
             self.first_frame = FirstFrame::Drawn;
         }
         let submission = crate::spans::time("submit", || self.queue.submit([commands]));
+        if xr_recorded {
+            crate::xr_bridge::submitted();
+        }
         if let Some(read) = after.or_else(|| self.after_submit()) {
             read();
         }
@@ -12761,8 +12777,17 @@ impl Renderer {
         {
             self.readback.present(&self.device, &mut encoder, image);
         }
+        // Starling VR: the kept menu's frame into the headset's view too.
+        let xr_recorded = surface_frame.is_none()
+            && self
+                .offscreen
+                .as_ref()
+                .is_some_and(|image| crate::xr_bridge::record(&self.device, &mut encoder, image));
         let commands = crate::spans::time("encode", || encoder.finish());
         let submission = crate::spans::time("submit", || self.queue.submit([commands]));
+        if xr_recorded {
+            crate::xr_bridge::submitted();
+        }
         self.last_wait += self.queue.take_waited();
         let present = Instant::now();
         if let Some(surface_frame) = surface_frame {
