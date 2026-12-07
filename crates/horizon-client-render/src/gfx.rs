@@ -2566,6 +2566,15 @@ fn device_search(
     arch: &str,
     wgpu_backend: bool,
 ) -> Vec<(Vec<wgpu::Backends>, bool)> {
+    // Starling VR: the headset's OpenXR session is made on the renderer's Vulkan device, so a
+    // headset build keeps Vulkan whatever the setting says (an OpenGL ES fallback left by a
+    // flat start would leave the headset with no frames).
+    let api = if crate::xr_bridge::active() && api == GraphicsApi::OpenGl {
+        log::warn!("Starling VR: graphicsApi is OpenGL ES; the headset needs Vulkan, so Vulkan");
+        GraphicsApi::Vulkan
+    } else {
+        api
+    };
     let chosen = backend_order(api, os, arch, wgpu_backend);
     let others: Vec<_> = backend_order(GraphicsApi::Auto, os, arch, wgpu_backend)
         .into_iter()
@@ -12651,6 +12660,11 @@ impl Renderer {
         let submission = crate::spans::time("submit", || self.queue.submit([commands]));
         if xr_recorded {
             crate::xr_bridge::submitted();
+            // The headset showed the frame: the start went through, as a presented one does
+            // below (the window's surface presents nothing in VR).
+            if let Some(marker) = self.start_marker.take() {
+                let _ = std::fs::remove_file(marker);
+            }
         }
         if let Some(read) = after.or_else(|| self.after_submit()) {
             read();
