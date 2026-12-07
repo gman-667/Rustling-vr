@@ -67,6 +67,8 @@ impl Game<'_> {
             && !self.screen_over_playing()
             && self.sleeping.is_none()
             && self.player.is_some()
+            // Starling VR: its rows name a pad's buttons, not the Touch controllers'.
+            && self.xr_aim().is_none()
             && !self
                 .debug_entries
                 .any_enabled(self.debug, self.reduced_debug_info())

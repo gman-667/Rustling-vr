@@ -2264,6 +2264,22 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
         wgpu::rwh::HasDisplayHandle::display_handle(&*self.0)
     }
 }
+/// The sky's rays come from `ndc * (aspect * tan, tan)` at view depth -1, as a lens centred on
+/// the view sees. `projection`'s lens may be off centre (a headset eye: x and y shifted in its
+/// third column); this shears those rays onto it, and is the identity for a centred lens.
+fn lens_offset(projection: &Mat4) -> Mat4 {
+    let (xs, ys) = (projection.x_axis.x, projection.y_axis.y);
+    if xs == 0.0 || ys == 0.0 {
+        return Mat4::IDENTITY;
+    }
+    let (xo, yo) = (projection.z_axis.x / xs, projection.z_axis.y / ys);
+    Mat4::from_cols(
+        glam::Vec4::X,
+        glam::Vec4::Y,
+        glam::Vec4::new(-xo, -yo, 1.0, 0.0),
+        glam::Vec4::W,
+    )
+}
 /// Starling VR: where the HUD shows in an eye's picture of `width` x `height` pixels: its
 /// panel (`Eye::hud`, the window's shape) as the eye sees it, so both eyes see it where it is
 /// (on the wrist, or ahead) instead of over the whole view. None when the eye can't see it.
@@ -2281,8 +2297,17 @@ fn xr_hud_panel(eye: &crate::xr_bridge::Eye, width: u32, height: u32) -> Option<
     let fy = |y: f32| (u - y / depth) / (u - d) * h;
     let (x0, x1) = (fx(cx - half_w), fx(cx + half_w));
     let (y0, y1) = (fy(cy + half_h), fy(cy - half_h));
-    // wgpu wants the viewport inside the picture: a panel partly out of view is left out.
-    (x0 >= 0.0 && y0 >= 0.0 && x1 <= w && y1 <= h && x1 - x0 >= 1.0 && y1 - y0 >= 1.0)
+    // A viewport may reach past the picture (wgpu allows up to twice the largest texture each
+    // way): a panel partly out of view is cut at the edge, the same in both eyes.
+    let reach = 8192.0;
+    (x1 - x0 >= 1.0
+        && y1 - y0 >= 1.0
+        && x1 - x0 <= reach
+        && y1 - y0 <= reach
+        && x0 > -reach
+        && y0 > -reach
+        && x1 < reach
+        && y1 < reach)
         .then_some([x0, y0, x1 - x0, y1 - y0])
 }
 /// The backends to open a device on, each tried in turn until one gives a
@@ -8867,7 +8892,10 @@ impl Renderer {
                 views.primary().aspect,
                 views.primary().tan_half_fov,
             ],
-            inverse_view: view.inverse().to_cols_array_2d(),
+            // The sky's rays (terrain.wgsl `view_ray`) are built for a lens centred on the
+            // view: a headset eye's is off centre, which this folds in.
+            inverse_view: (view.inverse() * lens_offset(&views.primary().projection))
+                .to_cols_array_2d(),
             sunrise: frame.sky.sunrise_color,
             sun: [sun.x, sun.y, sun.z, frame.sky.star_brightness],
             fog_ends: [
@@ -9928,7 +9956,17 @@ impl Renderer {
             let view = views.primary();
             // Far enough for the disc's rim, 512 out: the sky draws without a depth test.
             let fov = (2.0 * view.tan_half_fov.atan()).to_degrees();
-            let projection = jitter * world_projection(fov, view.aspect, 2048.0) * pose;
+            let lens = if self.xr_eye.is_some() {
+                // A headset eye's own lens (off centre), its far plane as far out.
+                let (near, far) = (NEAR_PLANE, 2048.0);
+                let mut lens = view.projection;
+                lens.z_axis.z = near / (far - near);
+                lens.w_axis.z = near * far / (far - near);
+                lens
+            } else {
+                world_projection(fov, view.aspect, 2048.0)
+            };
+            let projection = jitter * lens * pose;
             let [r, g, b, ..] = frame.sky.sky_color;
             let sky =
                 core_sky::uniforms(block, projection, view.view, [r, g, b, 1.0], fog_color, fog);

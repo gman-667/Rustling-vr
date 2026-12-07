@@ -296,8 +296,8 @@ const HUD_DISTANCE: f32 = 1.25;
 const HUD_HEAD_WIDTH: f32 = 1.05;
 const DOWN: f32 = 0.8;
 const UP: f32 = 0.2;
-/// One snap turn, in degrees.
-const SNAP: f32 = 30.0;
+/// One snap turn, in degrees (Vivecraft's worldRotationIncrement).
+const SNAP: f32 = 45.0;
 
 /// The eyes' swapchains, the size of the game's picture.
 struct Stereo {
