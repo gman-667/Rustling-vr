@@ -21,6 +21,9 @@ pub struct Eye {
     /// How far right of the middle between the eyes this eye is, in metres along the head's
     /// own x axis (negative for the left eye): the HUD panel's disparity.
     pub side: f32,
+    /// The HUD's panel, facing the eye: its middle in the eye's own frame (x right, y up, the
+    /// eye looking down -z), in metres, and its width.
+    pub hud: ([f32; 3], f32),
 }
 
 /// What takes the frames: horizon-xr's OpenXR session.

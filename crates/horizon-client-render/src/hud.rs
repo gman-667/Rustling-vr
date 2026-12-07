@@ -3701,6 +3701,10 @@ impl HudRenderer {
         if vertices.is_empty() || size.contains(&0) {
             return;
         }
+        // Starling VR: a panel the eye can't see draws nothing.
+        if self.viewport.is_some_and(|[_, _, w, h]| w < 1.0 || h < 1.0) {
+            return;
+        }
         let mut attachments = [None, None];
         attachments[0] = Some(wgpu::RenderPassColorAttachment {
             view: target,

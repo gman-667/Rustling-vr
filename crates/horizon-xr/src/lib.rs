@@ -279,6 +279,14 @@ impl Bridge {
 /// How far the head may lean from where the player stands, in metres (blocks), before the
 /// player's spot follows it; how far it may go down (crouching) and up.
 const LEAN: f32 = 0.3;
+/// The wrist HUD: its width, and its middle from the left controller's aim pose (above it, and
+/// back toward the wrist), in metres.
+const HUD_WRIST_WIDTH: f32 = 0.32;
+const HUD_WRIST_UP: f32 = 0.08;
+const HUD_WRIST_BACK: f32 = 0.12;
+/// The HUD ahead of the head (Vivecraft's hudDistance), and its width there.
+const HUD_DISTANCE: f32 = 1.25;
+const HUD_HEAD_WIDTH: f32 = 1.05;
 const DOWN: f32 = 0.8;
 const UP: f32 = 0.2;
 /// One snap turn, in degrees.
@@ -456,6 +464,18 @@ impl Run {
             },
         )
         .x;
+        // The HUD: on the left wrist (Vivecraft's HUDLock.WRIST), or ahead of the head while
+        // the left controller is not tracked.
+        let (hud_centre, hud_width) = match self.controls.scene.hands[0] {
+            Some(wrist) => (
+                math::transform(wrist, xr::Vector3f { x: 0.0, y: HUD_WRIST_UP, z: HUD_WRIST_BACK }),
+                HUD_WRIST_WIDTH,
+            ),
+            None => (
+                math::transform(head.pose, xr::Vector3f { x: 0.0, y: 0.0, z: -HUD_DISTANCE }),
+                HUD_HEAD_WIDTH,
+            ),
+        };
         let eyes = [0, 1].map(|i| {
             let view = &views[i];
             let rotation = math::multiply(world, view.pose.orientation);
@@ -478,6 +498,10 @@ impl Run {
                     view.fov.angle_down.tan(),
                 ],
                 side: if i == 0 { -half } else { half },
+                hud: {
+                    let centre = math::inverse_transform(view.pose, hud_centre);
+                    ([centre.x, centre.y, centre.z], hud_width)
+                },
             }
         });
         // Where the head looks, as the game's yaw and pitch, for the player to face it.

@@ -2261,23 +2261,26 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
         wgpu::rwh::HasDisplayHandle::display_handle(&*self.0)
     }
 }
-/// Starling VR: where the HUD shows in an eye's picture of `width` x `height` pixels, as a
-/// flat panel ahead of the head (`XR_HUD_WIDTH` metres wide, `XR_HUD_DISTANCE` away, the
-/// window's shape), so both eyes see it at that distance instead of over the whole view.
-fn xr_hud_panel(eye: &crate::xr_bridge::Eye, width: u32, height: u32) -> [f32; 4] {
-    const XR_HUD_DISTANCE: f32 = 1.3;
-    const XR_HUD_WIDTH: f32 = 1.1;
+/// Starling VR: where the HUD shows in an eye's picture of `width` x `height` pixels: its
+/// panel (`Eye::hud`, the window's shape) as the eye sees it, so both eyes see it where it is
+/// (on the wrist, or ahead) instead of over the whole view. None when the eye can't see it.
+fn xr_hud_panel(eye: &crate::xr_bridge::Eye, width: u32, height: u32) -> Option<[f32; 4]> {
     let [l, r, u, d] = eye.tangents;
+    let ([cx, cy, cz], panel) = eye.hud;
+    if cz > -0.05 {
+        return None;
+    }
     let (w, h) = (width.max(1) as f32, height.max(1) as f32);
-    let half_w = XR_HUD_WIDTH * 0.5;
+    let half_w = panel * 0.5;
     let half_h = half_w * h / w;
-    let fx = |x: f32| ((x - eye.side) / XR_HUD_DISTANCE - l) / (r - l);
-    let fy = |y: f32| (u - y / XR_HUD_DISTANCE) / (u - d);
-    let x0 = (fx(-half_w) * w).clamp(0.0, w - 1.0);
-    let x1 = (fx(half_w) * w).clamp(x0 + 1.0, w);
-    let y0 = (fy(half_h) * h).clamp(0.0, h - 1.0);
-    let y1 = (fy(-half_h) * h).clamp(y0 + 1.0, h);
-    [x0, y0, x1 - x0, y1 - y0]
+    let depth = -cz;
+    let fx = |x: f32| (x / depth - l) / (r - l) * w;
+    let fy = |y: f32| (u - y / depth) / (u - d) * h;
+    let (x0, x1) = (fx(cx - half_w), fx(cx + half_w));
+    let (y0, y1) = (fy(cy + half_h), fy(cy - half_h));
+    // wgpu wants the viewport inside the picture: a panel partly out of view is left out.
+    (x0 >= 0.0 && y0 >= 0.0 && x1 <= w && y1 <= h && x1 - x0 >= 1.0 && y1 - y0 >= 1.0)
+        .then_some([x0, y0, x1 - x0, y1 - y0])
 }
 /// The backends to open a device on, each tried in turn until one gives a
 /// device. `api` is the player's choice (`GraphicsApi::with_env` applied);
@@ -8372,7 +8375,10 @@ impl Renderer {
                 for (index, eye) in eyes.iter().enumerate() {
                     crate::xr_bridge::set_eye(index);
                     self.xr_eye = Some(View::headset(eye, frame.depth_far));
-                    self.hud.viewport = Some(xr_hud_panel(eye, self.config.width, self.config.height));
+                    self.hud.viewport = Some(
+                        xr_hud_panel(eye, self.config.width, self.config.height)
+                            .unwrap_or([0.0; 4]),
+                    );
                     rendered = self.draw_frame(frame, None, self.output);
                     if rendered.is_err() {
                         break;
