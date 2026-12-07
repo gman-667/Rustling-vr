@@ -470,6 +470,12 @@ impl Run {
                 xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
             )
         });
+        // ClientDataHolder.vrSettings: the menus change them, so read them each frame.
+        self.vr_settings = vivecraft::settings::shared().clone();
+        if vivecraft::provider::mcvr::take_reset_position() {
+            // MCVR.resetPosition: not ported yet (the play area's origin is the runtime's).
+            log::info!("Vivecraft: Reset Origin asked for; not ported yet");
+        }
         if let Some(head) = head_now {
             let ctx = self.gui_context(head.pose);
             if screen_open != self.screen_open {
@@ -478,7 +484,9 @@ impl Run {
                 } else {
                     (Some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other), None)
                 };
-                self.gui.on_screen_changed(&mut self.vr_settings, &ctx, previous, new, true);
+                let mut shared = vivecraft::settings::shared();
+                self.gui.on_screen_changed(&mut shared, &ctx, previous, new, true);
+                self.vr_settings = shared.clone();
                 self.screen_open = screen_open;
             }
         }

@@ -2081,6 +2081,7 @@ dependencies = [
  "tempfile",
  "unicode-bidi",
  "ureq",
+ "vivecraft",
  "wgpu",
  "winit",
  "zip",

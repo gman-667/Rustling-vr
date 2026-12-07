@@ -51,6 +51,7 @@ impl OptionsUi {
                 page if Self::controller_page(page).is_some() => &mut self.controller,
                 page if Self::shader_page(page).is_some() => &mut self.shader,
                 Page::PackOptions => &mut self.pack_options,
+                Page::Vivecraft => &mut self.vivecraft,
                 _ => unreachable!("prepared shell page"),
             };
             hosted.discard_draw();

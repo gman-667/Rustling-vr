@@ -217,6 +217,14 @@ macro_rules! settings {
                 settings
             }
 
+            /// One `name:value` line of the options file over these settings: a line this
+            /// version doesn't know is kept (`preservedSettingMap`).
+            pub fn load_entry(&mut self, name: &str, value: &str) {
+                if !self.load_line(name, value) {
+                    self.preserved.insert(name.to_owned(), value.to_owned());
+                }
+            }
+
             fn load_line(&mut self, name: &str, value: &str) -> bool {
                 match name {
                     $($key => {
@@ -262,6 +270,15 @@ macro_rules! settings {
             }
         }
     };
+}
+
+/// `ClientDataHolder.vrSettings`: the one `VRSettings` the game's menus and the VR layer share.
+static SHARED: std::sync::LazyLock<std::sync::Mutex<VRSettings>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The shared settings, locked: hold the guard only as long as a read or a change takes.
+pub fn shared() -> std::sync::MutexGuard<'static, VRSettings> {
+    SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn strings<const N: usize>(list: [&str; N]) -> [String; N] {

@@ -24,6 +24,7 @@ impl OptionsUi {
             page if Self::controller_page(page).is_some() => Some(&self.controller),
             page if Self::shader_page(page).is_some() => Some(&self.shader),
             Page::PackOptions => Some(&self.pack_options),
+            Page::Vivecraft => Some(&self.vivecraft),
             _ => None,
         }
     }
@@ -37,6 +38,7 @@ impl OptionsUi {
             page if Self::controller_page(page).is_some() => Some(&mut self.controller),
             page if Self::shader_page(page).is_some() => Some(&mut self.shader),
             Page::PackOptions => Some(&mut self.pack_options),
+            Page::Vivecraft => Some(&mut self.vivecraft),
             _ => None,
         }
     }
@@ -65,7 +67,7 @@ impl OptionsUi {
             return;
         }
         // Every shell: the click may have changed the page.
-        let shells: [&mut dyn shell::Hosted; 7] = [
+        let shells: [&mut dyn shell::Hosted; 8] = [
             &mut self.extras,
             &mut self.graphics,
             &mut self.controller,
@@ -73,6 +75,7 @@ impl OptionsUi {
             &mut self.radial_pick,
             &mut self.shader,
             &mut self.pack_options,
+            &mut self.vivecraft,
         ];
         for shell in shells {
             shell.clicks_step(false);
