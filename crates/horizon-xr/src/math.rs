@@ -31,7 +31,7 @@ fn cross(a: Vector3f, b: Vector3f) -> Vector3f {
     )
 }
 
-fn conjugate(q: Quaternionf) -> Quaternionf {
+pub fn conjugate(q: Quaternionf) -> Quaternionf {
     Quaternionf {
         x: -q.x,
         y: -q.y,

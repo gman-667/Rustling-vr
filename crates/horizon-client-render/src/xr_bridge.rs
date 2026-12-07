@@ -18,6 +18,9 @@ pub struct Eye {
     pub offset: [f32; 3],
     /// The tangents of the lens's half angles: left (negative), right, up, down (negative).
     pub tangents: [f32; 4],
+    /// How far right of the middle between the eyes this eye is, in metres along the head's
+    /// own x axis (negative for the left eye): the HUD panel's disparity.
+    pub side: f32,
 }
 
 /// What takes the frames: horizon-xr's OpenXR session.

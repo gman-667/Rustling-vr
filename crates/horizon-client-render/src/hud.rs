@@ -3274,6 +3274,9 @@ pub struct HudRenderer {
     /// Target pixels per window pixel: above 1 for a screenshot drawn larger than the
     /// window (`Renderer::screenshot_quality`).
     pub zoom: f32,
+    /// Starling VR: the part of the target the HUD is drawn into (x, y, width, height in
+    /// pixels), a panel in front of the eye in place of the whole picture.
+    pub viewport: Option<[f32; 4]>,
 }
 impl HudRenderer {
     pub fn new(
@@ -3555,6 +3558,7 @@ impl HudRenderer {
             atlas_view: view.clone(),
             pack_text: None,
             zoom: 1.0,
+            viewport: None,
         })
     }
     /// Draw the CIT glint layers of `textures` (the pack's enchantment rules); `None` or no
@@ -3750,10 +3754,25 @@ impl HudRenderer {
             });
             pass.set_bind_group(0, &self.group, &[]);
             pass.set_vertex_buffer(0, self.buffer.slice(..));
+            if let Some([vx, vy, vw, vh]) = self.viewport {
+                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+            }
             if let Some(clip) = clip {
                 let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
                 let (x, y) = (x.min(size[0]), y.min(size[1]));
                 let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
+                // In a VR panel the clip shrinks with the picture.
+                let (x, y, w, h) = match self.viewport {
+                    Some([vx, vy, vw, vh]) => {
+                        let (sx, sy) = (vw / size[0] as f32, vh / size[1] as f32);
+                        let x0 = (vx + x as f32 * sx).max(0.0) as u32;
+                        let y0 = (vy + y as f32 * sy).max(0.0) as u32;
+                        let x1 = ((vx + (x + w) as f32 * sx).max(0.0) as u32).min(size[0]);
+                        let y1 = ((vy + (y + h) as f32 * sy).max(0.0) as u32).min(size[1]);
+                        (x0.min(x1), y0.min(y1), x1.saturating_sub(x0), y1.saturating_sub(y0))
+                    }
+                    None => (x, y, w, h),
+                };
                 if w == 0 || h == 0 {
                     at = end;
                     continue;
@@ -3771,6 +3790,8 @@ impl HudRenderer {
                     Blend::Additive => &self.additive_pipeline,
                     Blend::Depth(_) => &self.depth_pipeline,
                     Blend::DepthGlint(_) => &self.depth_glint_pipeline,
+                    // The vignette darkens the window's edges, which a VR panel has not.
+                    Blend::Vignette if self.viewport.is_some() => continue,
                     Blend::Vignette => &self.vignette_pipeline,
                     Blend::EndPortal => &self.end_portal_pipeline,
                     Blend::CitGlint(blend) => {

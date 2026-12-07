@@ -445,6 +445,17 @@ impl Run {
             z: 0.0,
             w: (phi * 0.5).cos(),
         };
+        // Each eye's place from the middle between them, along the head's x axis.
+        let (p0, p1) = (views[0].pose.position, views[1].pose.position);
+        let half = math::rotate(
+            math::conjugate(head.pose.orientation),
+            xr::Vector3f {
+                x: (p1.x - p0.x) * 0.5,
+                y: (p1.y - p0.y) * 0.5,
+                z: (p1.z - p0.z) * 0.5,
+            },
+        )
+        .x;
         let eyes = [0, 1].map(|i| {
             let view = &views[i];
             let rotation = math::multiply(world, view.pose.orientation);
@@ -466,6 +477,7 @@ impl Run {
                     view.fov.angle_up.tan(),
                     view.fov.angle_down.tan(),
                 ],
+                side: if i == 0 { -half } else { half },
             }
         });
         // Where the head looks, as the game's yaw and pitch, for the player to face it.
