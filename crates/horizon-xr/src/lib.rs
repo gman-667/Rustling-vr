@@ -22,7 +22,7 @@ use ash::vk::{self, Handle};
 use horizon_client_render::xr_bridge::{self, XrFrames};
 use openxr as xr;
 
-pub use input::{Pointer, XrPad, head_look, pad, set_world_view, take_pointer};
+pub use input::{Aim, Pointer, XrPad, hand_aim, head_look, pad, set_world_view, take_pointer};
 
 /// How far in front of the player the window floats, and how wide it is, in metres.
 const DISTANCE: f32 = 1.6;
@@ -485,6 +485,36 @@ impl Run {
         let yaw = self.turn - (-forward.x).atan2(-forward.z).to_degrees();
         let pitch = -forward.y.clamp(-1.0, 1.0).asin().to_degrees();
         input::set_head_look(Some(((yaw + 180.0).rem_euclid(360.0) - 180.0, pitch)));
+        // The controllers' aims in the game's axes, from the camera as the eyes are.
+        let aims = self.controls.scene.hands.map(|pose| {
+            let pose = pose?;
+            let p = pose.position;
+            let offset = math::rotate(
+                world,
+                xr::Vector3f {
+                    x: p.x - anchor.x,
+                    y: p.y - anchor.y,
+                    z: p.z - anchor.z,
+                },
+            );
+            let dir = math::rotate(
+                math::multiply(world, pose.orientation),
+                xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 },
+            );
+            Some(input::Aim {
+                offset: [offset.x, offset.y, offset.z],
+                dir: [dir.x, dir.y, dir.z],
+            })
+        });
+        input::set_hand_aims(aims);
+        // The left stick walks where the left controller points (Vivecraft's default).
+        if let Some(left) = self.controls.scene.hands[0] {
+            let f = math::rotate(left.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
+            if f.x.abs() + f.z.abs() > 1e-3 {
+                let heading = |v: xr::Vector3f| (-v.x).atan2(-v.z);
+                input::steer(heading(f) - heading(forward));
+            }
+        }
         self.stereo_frame = Some(StereoFrame {
             time,
             views,

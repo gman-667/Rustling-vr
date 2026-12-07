@@ -74,6 +74,46 @@ static LOOK: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
 pub(crate) fn set_head_look(look: Option<(f32, f32)>) {
     *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = look;
+    if look.is_none() {
+        *AIMS.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+    }
+}
+
+/// A controller's aim in the world, in the game's axes (Minecraft's: y up, yaw 0 facing +z).
+#[derive(Clone, Copy, Debug)]
+pub struct Aim {
+    /// Where the controller is from the game's camera (the player's eyes), in blocks.
+    pub offset: [f32; 3],
+    /// Where it points, a unit vector.
+    pub dir: [f32; 3],
+}
+
+static AIMS: Mutex<[Option<Aim>; 2]> = Mutex::new([None, None]);
+
+/// Where a hand's controller is and points in the world (0 left, 1 right), as Vivecraft aims
+/// with it: None off the world view or while the controller is not tracked.
+pub fn hand_aim(hand: usize) -> Option<Aim> {
+    AIMS.lock().unwrap_or_else(|e| e.into_inner()).get(hand).copied().flatten()
+}
+
+pub(crate) fn set_hand_aims(aims: [Option<Aim>; 2]) {
+    *AIMS.lock().unwrap_or_else(|e| e.into_inner()) = aims;
+}
+
+/// Vivecraft's free move (`FreeMove.CONTROLLER`): the left stick walks where the left
+/// controller points, `angle` radians to the left of where the head faces, not where the head
+/// does. The game walks relative to the head's yaw, so the stick turns by the difference.
+pub(crate) fn steer(angle: f32) {
+    let mut shared = shared();
+    let Some(pad) = shared.pad.as_mut() else {
+        return;
+    };
+    // The stick as right and forward (Android's y grows downwards).
+    let (x, y) = (pad.axes.x, -pad.axes.y);
+    let (s, c) = angle.sin_cos();
+    let (x, y) = (x * c - y * s, x * s + y * c);
+    pad.axes.x = x.clamp(-1.0, 1.0);
+    pad.axes.y = (-y).clamp(-1.0, 1.0);
 }
 
 const PRESS: f32 = 0.6;
@@ -297,28 +337,74 @@ impl Controls {
             }
         };
         let grip = |hand: usize| pointer_hand != Some(hand) && self.squeezes[hand];
-        let axes = Axes {
-            x: stick[0][0],
-            // Android's y axes grow downwards.
-            y: -stick[0][1],
-            // In the world the right stick snap-turns the headset's view instead.
-            z: if world { 0.0 } else { stick[1][0] },
-            rz: if world { 0.0 } else { -stick[1][1] },
-            ltrigger: trigger_value(0),
-            rtrigger: trigger_value(1),
-            ..Axes::default()
+        let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
+            .map(|action| bool_of(action, xr::Path::NULL));
+        let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
+        let (axes, buttons) = if world {
+            // Vivecraft's in-game layout on Touch controllers (oculus_defaults.json), as the
+            // game's pad buttons that do the same: right trigger attacks, A uses, the grips
+            // step the hotbar, the left stick walks and its click jumps, the right stick
+            // turns (the headset's snap turn) and its click sneaks, B opens the radial menu,
+            // X the inventory and Y (or the menu button) the pause menu.
+            let axes = Axes {
+                x: stick[0][0],
+                // Android's y axes grow downwards.
+                y: -stick[0][1],
+                ltrigger: if a { 1.0 } else { 0.0 },
+                rtrigger: trigger[1],
+                ..Axes::default()
+            };
+            let buttons = vec![
+                (Button::South, clicks[0]),
+                (Button::North, x),
+                (Button::DPadRight, b),
+                (Button::Start, y || menu),
+                (Button::LeftBumper, grip(0)),
+                (Button::RightBumper, grip(1)),
+                (Button::RightStick, clicks[1]),
+            ];
+            (axes, buttons)
+        } else {
+            let axes = Axes {
+                x: stick[0][0],
+                y: -stick[0][1],
+                z: stick[1][0],
+                rz: -stick[1][1],
+                ltrigger: trigger_value(0),
+                rtrigger: trigger_value(1),
+                ..Axes::default()
+            };
+            let buttons = vec![
+                (Button::South, a),
+                (Button::East, b),
+                (Button::West, x),
+                // Y is Vivecraft's menu button: it closes a screen as it opens the pause menu.
+                (Button::Start, y || menu),
+                (Button::LeftBumper, grip(0)),
+                (Button::RightBumper, grip(1)),
+                (Button::LeftStick, clicks[0]),
+                (Button::RightStick, clicks[1]),
+            ];
+            (axes, buttons)
         };
-        let buttons = vec![
-            (Button::South, bool_of(&self.a, xr::Path::NULL)?),
-            (Button::East, bool_of(&self.b, xr::Path::NULL)?),
-            (Button::West, bool_of(&self.x, xr::Path::NULL)?),
-            (Button::North, bool_of(&self.y, xr::Path::NULL)?),
-            (Button::Start, bool_of(&self.menu, xr::Path::NULL)?),
-            (Button::LeftBumper, grip(0)),
-            (Button::RightBumper, grip(1)),
-            (Button::LeftStick, clicks[0]),
-            (Button::RightStick, clicks[1]),
-        ];
+        // Every button the other layout uses is reported too, so a switch leaves none held.
+        let mut buttons = buttons;
+        for button in [
+            Button::South,
+            Button::East,
+            Button::West,
+            Button::North,
+            Button::Start,
+            Button::DPadRight,
+            Button::LeftBumper,
+            Button::RightBumper,
+            Button::LeftStick,
+            Button::RightStick,
+        ] {
+            if !buttons.iter().any(|(b, _)| *b == button) {
+                buttons.push((button, false));
+            }
+        }
         shared.pad = Some(XrPad { buttons, axes });
         if !events.is_empty() && self.sent < 20 {
             log::info!("Starling VR: pointer {events:?}");

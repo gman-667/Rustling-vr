@@ -220,6 +220,8 @@ impl Game<'_> {
             && !self.debug_crosshair()
             && !self.touch_hides_crosshair()
             && !self.overlay_holds_view()
+            // Starling VR: the controller aims, not the middle of the view.
+            && self.xr_aim().is_none()
         {
             let attack = (indicator == 1).then_some(strength);
             let full = attack.is_some_and(|a| {

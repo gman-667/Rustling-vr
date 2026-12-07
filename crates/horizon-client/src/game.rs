@@ -2433,14 +2433,37 @@ impl Game<'_> {
             let eye = [x, y + f64::from(e.eye_height), z];
             return Some((eye, pick_view_vector(e.y_rot, e.x_rot)));
         }
+        if let Some(aim) = self.xr_aim() {
+            return Some(aim);
+        }
         let dir = self
             .touch_aim_dir()
             .unwrap_or_else(|| pick_view_vector(self.yaw, self.pitch));
         Some((self.eye_position()?, dir))
     }
+    /// Starling VR: the right controller's ray, from where it is, as Vivecraft aims every
+    /// pick, attack and use with the main hand. None off the headset's world view.
+    fn xr_aim(&self) -> Option<([f64; 3], [f64; 3])> {
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        {
+            let aim = horizon_xr::hand_aim(1)?;
+            let eye = self.eye_position()?;
+            let from = std::array::from_fn(|i| eye[i] + f64::from(aim.offset[i]));
+            return Some((from, aim.dir.map(f64::from)));
+        }
+        #[allow(unreachable_code)]
+        None
+    }
     /// The look a use acts with (BlockPlaceContext's rotation) and the server
     /// is told: the view's, or the finger's with tap to interact.
     fn interaction_rotation(&self) -> (f32, f32) {
+        if let Some((_, [x, y, z])) = self.xr_aim() {
+            let yaw = (-x).atan2(z).to_degrees() as f32;
+            let pitch = (-y).clamp(-1.0, 1.0).asin().to_degrees() as f32;
+            let turn = (yaw - self.yaw).rem_euclid(360.0);
+            let turn = if turn > 180.0 { turn - 360.0 } else { turn };
+            return (self.yaw + turn, pitch);
+        }
         self.touch_aim_rotation().unwrap_or((self.yaw, self.pitch))
     }
     /// `Player.blockInteractionRange`: the block pick's and mining's reach.
