@@ -893,6 +893,54 @@ impl Game<'_> {
     }
 
     /// The right stick turns the view, once per frame (`Entity.turn`).
+    /// How far from the hand a swing reaches a mob, in blocks (Vivecraft's sword: 1.9 m).
+    #[cfg(all(target_os = "android", feature = "xr"))]
+    const XR_SWING_REACH: f64 = 1.9;
+    /// Starling VR: a real jump holds jump and a real crouch holds sneak (Vivecraft's
+    /// JumpTracker and SneakTracker), as the keys would, pressed and released on each change.
+    #[cfg(all(target_os = "android", feature = "xr"))]
+    fn xr_body_keys(&mut self) {
+        static HELD: std::sync::Mutex<horizon_xr::BodyMotion> =
+            std::sync::Mutex::new(horizon_xr::BodyMotion {
+                jump: false,
+                sneak: false,
+                swing: [false, false],
+            });
+        let now = horizon_xr::body_motion();
+        let was = std::mem::replace(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()), now);
+        for (key, down, before) in [
+            (KeyCode::Space, now.jump, was.jump),
+            (KeyCode::ShiftLeft, now.sneak, was.sneak),
+        ] {
+            if down != before
+                && let Err(e) = self.mapped_key(key, down, false, key, Source::Pad)
+            {
+                log::warn!("Starling VR: body key {key:?}: {e}");
+            }
+        }
+        // A fast swing of the right hand into a mob within reach of the hand hits it
+        // (Vivecraft's SwingTracker, weapon collision AUTO: not in creative), as a click.
+        if now.swing[1] && !was.swing[1] && !self.creative && !self.spectator() {
+            let near = self.crosshair_target().is_some_and(|target| match target {
+                mod_api::CrosshairTarget::Entity { point, .. } => {
+                    self.xr_aim().is_some_and(|(from, _)| {
+                        (0..3).map(|i| (point[i] - from[i]).powi(2)).sum::<f64>().sqrt()
+                            <= Self::XR_SWING_REACH
+                    })
+                }
+                _ => false,
+            });
+            if near {
+                for down in [true, false] {
+                    self.extras_mouse(MouseButton::Left, down);
+                    if let Err(e) = self.mouse_mapping(MouseButton::Left, down, Source::Pad) {
+                        log::warn!("Starling VR: swing: {e}");
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn pad_look(&mut self, seconds: f32) {
         // Starling VR: in the world the player faces where the headset looks.
         #[cfg(all(target_os = "android", feature = "xr"))]
@@ -902,6 +950,7 @@ impl Game<'_> {
         {
             let turn = (yaw - self.yaw + 180.0).rem_euclid(360.0) - 180.0;
             self.turn_player(f64::from(turn / 0.15), f64::from((pitch - self.pitch) / 0.15));
+            self.xr_body_keys();
             return;
         }
         let settings = &self.settings.controller;

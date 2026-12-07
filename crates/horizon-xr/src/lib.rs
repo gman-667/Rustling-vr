@@ -10,6 +10,7 @@
 #![cfg(target_os = "android")]
 #![allow(unsafe_code)]
 
+mod body;
 mod hands;
 mod input;
 mod math;
@@ -22,6 +23,7 @@ use ash::vk::{self, Handle};
 use horizon_client_render::xr_bridge::{self, XrFrames};
 use openxr as xr;
 
+pub use body::{BodyMotion, body_motion};
 pub use input::{
     Aim, Pointer, XrPad, hand_aim, head_look, pad, room_moved, room_offset, set_world_view,
     take_pointer,
@@ -165,6 +167,8 @@ struct Run {
     /// The room's spot under the player, in the LOCAL space: the head's walk from it is the
     /// roomscale move the game makes (`input::room_offset`).
     anchor: Option<xr::Vector3f>,
+    /// The body's motions: real jumps and crouches (Vivecraft's JumpTracker and SneakTracker).
+    body: body::Body,
     /// Frames shown with the window and without, for the log.
     shown: u64,
     empty: u64,
@@ -239,6 +243,7 @@ impl Bridge {
             turn: 0.0,
             turn_latched: false,
             anchor: None,
+            body: body::Body::default(),
             shown: 0,
             empty: 0,
             reported: std::time::Instant::now(),
@@ -312,6 +317,7 @@ impl XrFrames for Bridge {
         if !run.running || !input::world_view() {
             input::set_head_look(None);
             run.anchor = None;
+            run.body = body::Body::default();
             return None;
         }
         let blend = self.opened.blend;
@@ -448,6 +454,11 @@ impl Run {
         // (`room_offset`) and hands back how far it got (`room_moved`); what a wall stopped
         // stays between them, the head past the player as in Vivecraft.
         let h = head.pose.position;
+        let tips = self.controls.scene.hands.map(|pose| {
+            let tip = math::transform(pose?, xr::Vector3f { x: 0.0, y: 0.0, z: -body::TIP });
+            Some([tip.x, tip.y, tip.z])
+        });
+        self.body.update(h.y, tips);
         let mut anchor = self.anchor.unwrap_or(h);
         input::update_room(|[mx, mz]| {
             if mx != 0.0 || mz != 0.0 {
