@@ -24,6 +24,9 @@ pub struct Eye {
     /// The HUD's panel, facing the eye: its middle in the eye's own frame (x right, y up, the
     /// eye looking down -z), in metres, and its width.
     pub hud: ([f32; 3], f32),
+    /// The controllers (0 left, 1 right) as the eyes are given: each one's orientation and
+    /// its place from the camera, in the game's axes. The held item and arm are drawn there.
+    pub hands: [Option<([f32; 4], [f32; 3])>; 2],
 }
 
 /// What takes the frames: horizon-xr's OpenXR session.

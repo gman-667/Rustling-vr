@@ -1253,6 +1253,9 @@ pub struct Renderer {
     offscreen: Option<wgpu::Texture>,
     /// Starling VR: the eye this frame is being drawn for (`render`), else None.
     xr_eye: Option<View>,
+    /// Starling VR: the right controller's pose (camera-relative, the game's axes) while an
+    /// eye is drawn: the held item and arm are drawn there.
+    xr_hand: Option<Mat4>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5402,6 +5405,7 @@ impl Renderer {
             spare_surface: std::sync::Mutex::new(None),
             offscreen,
             xr_eye: None,
+            xr_hand: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8375,6 +8379,12 @@ impl Renderer {
                 for (index, eye) in eyes.iter().enumerate() {
                     crate::xr_bridge::set_eye(index);
                     self.xr_eye = Some(View::headset(eye, frame.depth_far));
+                    self.xr_hand = eye.hands[1].map(|([x, y, z, w], offset)| {
+                        Mat4::from_rotation_translation(
+                            glam::Quat::from_xyzw(x, y, z, w).normalize(),
+                            glam::Vec3::from(offset),
+                        )
+                    });
                     self.hud.viewport = Some(
                         xr_hud_panel(eye, self.config.width, self.config.height)
                             .unwrap_or([0.0; 4]),
@@ -8385,6 +8395,7 @@ impl Renderer {
                     }
                 }
                 self.xr_eye = None;
+                self.xr_hand = None;
                 self.hud.viewport = None;
                 rendered
             }
@@ -8972,7 +8983,18 @@ impl Renderer {
             self.config.height.max(1) as f32,
             frame.depth_far,
         ));
-        let hand_view_proj = hand_projection * frame.bob * view;
+        let hand_view_proj = match self.xr_hand {
+            // Starling VR (Vivecraft's VRArmRenderer): the first-person hand and item, laid
+            // out in the flat view's space, moved from where vanilla holds them (the right
+            // hand at 0.56 right, 0.52 down and 0.72 ahead, ItemInHandRenderer) onto the
+            // controller, and seen by the eye.
+            Some(grip) if self.xr_eye.is_some() => {
+                let flat = crate::camera::view_matrix(frame.yaw, frame.pitch);
+                let held = Mat4::from_translation(glam::Vec3::new(-0.56, 0.52, 0.72));
+                views.primary().projection * view * grip * held * flat
+            }
+            _ => hand_projection * frame.bob * view,
+        };
         let hand_globals = Globals {
             view_proj: hand_view_proj.to_cols_array_2d(),
             ..globals
@@ -10077,9 +10099,13 @@ impl Renderer {
         }
         let all_entities = &self.entity_batch.combined;
         let hand_quads = (frame.hand.len() / 4) as u32;
-        // Starling VR: the flat game's hand sits in a corner of the window, which an eye has
-        // not; it is left out of the headset's eyes (the controllers show the hands).
-        let shown_hand_quads = if self.xr_eye.is_some() { 0 } else { hand_quads };
+        // Starling VR: the hand is drawn at the right controller (`xr_hand`), and left out of
+        // an eye while that controller is not tracked.
+        let shown_hand_quads = if self.xr_eye.is_some() && self.xr_hand.is_none() {
+            0
+        } else {
+            hand_quads
+        };
         let additive_quads = (frame.additive.len() / 4) as u32 - self.entity_batch.moved_additive;
         let see_through_quads = (frame.see_through.len() / 4) as u32;
         let shadow_only_quads = (frame.shadow_only.len() / 4) as u32;

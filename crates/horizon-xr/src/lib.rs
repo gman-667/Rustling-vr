@@ -487,6 +487,16 @@ impl Run {
                 HUD_HEAD_WIDTH,
             ),
         };
+        let hand_poses = self.controls.scene.hands.map(|pose| {
+            let pose = pose?;
+            let r = math::multiply(world, pose.orientation);
+            let p = pose.position;
+            let o = math::rotate(
+                world,
+                xr::Vector3f { x: p.x - anchor.x, y: p.y - anchor.y, z: p.z - anchor.z },
+            );
+            Some(([r.x, r.y, r.z, r.w], [o.x, o.y, o.z]))
+        });
         let eyes = [0, 1].map(|i| {
             let view = &views[i];
             let rotation = math::multiply(world, view.pose.orientation);
@@ -513,6 +523,7 @@ impl Run {
                     let centre = math::inverse_transform(view.pose, hud_centre);
                     ([centre.x, centre.y, centre.z], hud_width)
                 },
+                hands: hand_poses,
             }
         });
         // Where the head looks, as the game's yaw and pitch, for the player to face it.
