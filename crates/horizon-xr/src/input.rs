@@ -76,6 +76,7 @@ pub(crate) fn set_head_look(look: Option<(f32, f32)>) {
     *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = look;
     if look.is_none() {
         *AIMS.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+        *ROOM.lock().unwrap_or_else(|e| e.into_inner()) = (None, [0.0, 0.0]);
     }
 }
 
@@ -86,6 +87,32 @@ pub struct Aim {
     pub offset: [f32; 3],
     /// Where it points, a unit vector.
     pub dir: [f32; 3],
+}
+
+/// Roomscale: how far the head is from the player's spot in the room (game axes, blocks, x and
+/// z), and what the game moved the player by since the headset last read it.
+static ROOM: Mutex<(Option<[f32; 2]>, [f32; 2])> = Mutex::new((None, [0.0, 0.0]));
+
+/// How far the player walked in the room and the player has not followed yet, in the game's
+/// axes (x, z), in blocks. None off the world view.
+pub fn room_offset() -> Option<[f32; 2]> {
+    let room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    room.0.map(|[x, z]| [x - room.1[0], z - room.1[1]])
+}
+
+/// The game moved the player by (x, z) blocks of `room_offset`.
+pub fn room_moved(by: [f32; 2]) {
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    room.1[0] += by[0];
+    room.1[1] += by[1];
+}
+
+/// Takes what the game moved the player by and sets the new offset `step` makes of it, in one
+/// go, so the game never sees a move counted twice.
+pub(crate) fn update_room(step: impl FnOnce([f32; 2]) -> Option<[f32; 2]>) {
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    let moved = std::mem::take(&mut room.1);
+    room.0 = step(moved);
 }
 
 static AIMS: Mutex<[Option<Aim>; 2]> = Mutex::new([None, None]);

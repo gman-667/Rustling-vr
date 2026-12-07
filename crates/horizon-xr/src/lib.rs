@@ -22,7 +22,10 @@ use ash::vk::{self, Handle};
 use horizon_client_render::xr_bridge::{self, XrFrames};
 use openxr as xr;
 
-pub use input::{Aim, Pointer, XrPad, hand_aim, head_look, pad, set_world_view, take_pointer};
+pub use input::{
+    Aim, Pointer, XrPad, hand_aim, head_look, pad, room_moved, room_offset, set_world_view,
+    take_pointer,
+};
 
 /// How far in front of the player the window floats, and how wide it is, in metres.
 const DISTANCE: f32 = 1.6;
@@ -159,8 +162,8 @@ struct Run {
     /// The snap turns so far, in degrees: the game's yaw the headset's forward faces.
     turn: f32,
     turn_latched: bool,
-    /// Where the player's head is taken to be, in the LOCAL space: leaning moves the eyes from
-    /// it, up to `LEAN`; further, it follows.
+    /// The room's spot under the player, in the LOCAL space: the head's walk from it is the
+    /// roomscale move the game makes (`input::room_offset`).
     anchor: Option<xr::Vector3f>,
     /// Frames shown with the window and without, for the log.
     shown: u64,
@@ -278,7 +281,6 @@ impl Bridge {
 
 /// How far the head may lean from where the player stands, in metres (blocks), before the
 /// player's spot follows it; how far it may go down (crouching) and up.
-const LEAN: f32 = 0.3;
 /// The wrist HUD: its width, and its middle from the left controller's aim pose (above it, and
 /// back toward the wrist), in metres.
 const HUD_WRIST_WIDTH: f32 = 0.32;
@@ -432,18 +434,6 @@ impl Run {
             self.stream.end(time, blend, &[])?;
             return Ok(None);
         }
-        // The player's spot follows the head past a lean.
-        let h = head.pose.position;
-        let mut anchor = self.anchor.unwrap_or(h);
-        let (dx, dz) = (h.x - anchor.x, h.z - anchor.z);
-        let lean = (dx * dx + dz * dz).sqrt();
-        if lean > LEAN {
-            let k = (lean - LEAN) / lean;
-            anchor.x += dx * k;
-            anchor.z += dz * k;
-        }
-        anchor.y = anchor.y.clamp(h.y - UP, h.y + DOWN);
-        self.anchor = Some(anchor);
         // The headset's LOCAL space in the game's axes: turned about y so its forward (-z)
         // faces the game's yaw `turn` (yaw 0 faces +z, yaw 90 faces -x).
         let phi = std::f32::consts::PI - self.turn.to_radians();
@@ -453,6 +443,27 @@ impl Run {
             z: 0.0,
             w: (phi * 0.5).cos(),
         };
+        // Roomscale (Vivecraft's VRPlayer.doPlayerMoveInRoom): the anchor is the room's spot
+        // under the player. The game moves the player as the head walks from it
+        // (`room_offset`) and hands back how far it got (`room_moved`); what a wall stopped
+        // stays between them, the head past the player as in Vivecraft.
+        let h = head.pose.position;
+        let mut anchor = self.anchor.unwrap_or(h);
+        input::update_room(|[mx, mz]| {
+            if mx != 0.0 || mz != 0.0 {
+                let back =
+                    math::rotate(math::conjugate(world), xr::Vector3f { x: mx, y: 0.0, z: mz });
+                anchor.x += back.x;
+                anchor.z += back.z;
+            }
+            anchor.y = anchor.y.clamp(h.y - UP, h.y + DOWN);
+            let walked = math::rotate(
+                world,
+                xr::Vector3f { x: h.x - anchor.x, y: 0.0, z: h.z - anchor.z },
+            );
+            Some([walked.x, walked.z])
+        });
+        self.anchor = Some(anchor);
         // Each eye's place from the middle between them, along the head's x axis.
         let (p0, p1) = (views[0].pose.position, views[1].pose.position);
         let half = math::rotate(

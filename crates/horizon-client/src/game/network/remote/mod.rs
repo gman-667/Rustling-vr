@@ -7329,6 +7329,11 @@ impl Game<'_> {
         }
         let sleeping = self.sleeping;
         let sleep_position = sleeping.and_then(|head| self.sleeping_position(head));
+        // Starling VR: roomscale (Vivecraft's VRPlayer.doPlayerMoveInRoom): the player follows
+        // the head as it walks in the room, except while sneaking.
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        let room = horizon_xr::room_offset()
+            .filter(|[x, z]| x * x + z * z > 1e-6 && !self.keys.held(Action::Sneak));
         let Some(player) = self.player.as_mut() else {
             return Ok(());
         };
@@ -7373,6 +7378,31 @@ impl Game<'_> {
                 block_registries: None,
             }
             .controlled_simulation_tick_with_sprint_window(keys, sprint_window)?;
+            #[cfg(all(target_os = "android", feature = "xr"))]
+            if let Some([x, z]) = room {
+                let before = player.position;
+                MotionWorld {
+                    entities: &entity_collisions,
+                    player: &mut *player,
+                    scene: &mut self.world,
+                    assets: &self.pack.assets,
+                    collision_binding: self.collision,
+                    resources: self.motion,
+                    health: &self.health_resources,
+                    loop_context: &self.loop_context,
+                    damage_hooks: &self.damage_hooks,
+                    tag_items: None,
+                    block_registries: None,
+                }
+                .move_self(
+                    &mut horizon_world::move_gate::MoveGate::new(),
+                    Vec3::new(f64::from(x), 0.0, f64::from(z)),
+                )?;
+                horizon_xr::room_moved([
+                    (player.position.x - before.x) as f32,
+                    (player.position.z - before.z) as f32,
+                ]);
+            }
         } else {
             // LivingEntity.baseTick counts hurtTime down for a dead or riding
             // player too (controlled_simulation_tick does it otherwise): left
