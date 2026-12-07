@@ -9018,7 +9018,10 @@ impl Renderer {
             // controller, and seen by the eye.
             Some(grip) if self.xr_eye.is_some() => {
                 let flat = crate::camera::view_matrix(frame.yaw, frame.pitch);
-                let held = Mat4::from_translation(glam::Vec3::new(-0.56, 0.52, 0.72));
+                // Vanilla's item sits 0.72 ahead, and so looks small; on a hand that close it
+                // is scaled down to about a real one's size.
+                let held = Mat4::from_scale(glam::Vec3::splat(XR_HELD_SCALE))
+                    * Mat4::from_translation(glam::Vec3::new(-0.56, 0.52, 0.72));
                 views.primary().projection * view * grip * held * flat
             }
             _ => hand_projection * frame.bob * view,
@@ -13477,6 +13480,8 @@ fn camera_section(camera: DVec3, min_y: i32) -> SectionKey {
 
 /// The near plane of the world's projection, in blocks.
 const NEAR_PLANE: f32 = 0.05;
+/// Starling VR: the held item's and arm's size on the controller, against vanilla's.
+const XR_HELD_SCALE: f32 = 0.45;
 
 /// Counts and offsets `Renderer::draw_overlay` draws from this frame's buffers.
 struct Overlay {
