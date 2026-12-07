@@ -21,12 +21,30 @@ pub struct Eye {
     /// How far right of the middle between the eyes this eye is, in metres along the head's
     /// own x axis (negative for the left eye): the HUD panel's disparity.
     pub side: f32,
-    /// The HUD's panel, facing the eye: its middle in the eye's own frame (x right, y up, the
-    /// eye looking down -z), in metres, and its width.
-    pub hud: ([f32; 3], f32),
+    /// Vivecraft's GUI quad (the HUD, or the open screen), in the eye's own frame; None when
+    /// none is drawn.
+    pub gui: Option<GuiPanel>,
     /// The controllers (0 left, 1 right) as the eyes are given: each one's orientation and
     /// its place from the camera, in the game's axes. The held item and arm are drawn there.
     pub hands: [Option<([f32; 4], [f32; 3])>; 2],
+}
+
+/// The quad the GUI (the HUD and any screen, drawn as on the flat window) is drawn on, as
+/// Vivecraft draws its `guiFramebuffer` (`GameRenderer.renderGuiLayer`).
+#[derive(Clone, Copy, Debug)]
+pub struct GuiPanel {
+    /// Its orientation in the eye's frame (x right, y up, the eye looking down -z), a unit
+    /// quaternion (x, y, z, w): the picture faces the quad's +z.
+    pub rotation: [f32; 4],
+    /// Its middle in the eye's frame, in metres.
+    pub centre: [f32; 3],
+    /// Its width and height, in metres.
+    pub size: [f32; 2],
+    /// The colour's alpha it is drawn with (`hudOpacity`).
+    pub alpha: f32,
+    /// The controller's cursor on it, (0, 0) its top left to (1, 1) its bottom right
+    /// (Vivecraft's `Gui.drawMouseMenuQuad`).
+    pub cursor: Option<[f32; 2]>,
 }
 
 /// What takes the frames: horizon-xr's OpenXR session.

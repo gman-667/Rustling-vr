@@ -1,0 +1,15 @@
+[package]
+name = "vivecraft"
+version = "0.1.0"
+edition.workspace = true
+# Vivecraft's own code (Minecrift's /src/) is LGPL 3.0 or later; this port of it is too.
+license = "LGPL-3.0-or-later"
+rust-version = "1.95"
+description = "Vivecraft 1.18 (github.com/jrbudda/Vivecraft_118) ported to Rust for Starling VR"
+publish = false
+
+[dependencies]
+glam = "0.30"
+
+[lints]
+workspace = true

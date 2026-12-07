@@ -22,7 +22,15 @@ pub enum Pointer {
     Moved(f64, f64),
     Left(bool),
     Right(bool),
+    Middle(bool),
+    /// The wheel, in lines (up positive).
+    Wheel(f32),
 }
+
+/// Vivecraft's GUI (`GuiHandler.processGui`): where the main hand's ray puts the mouse on the
+/// screen's quad in the room, given the controllers' aim poses (0 left, 1 right), in the
+/// window's pixels.
+pub(crate) type GuiMouse<'a> = &'a mut dyn FnMut(&[Option<xr::Posef>; 2]) -> Option<[f64; 2]>;
 
 struct Shared {
     pad: Option<XrPad>,
@@ -177,6 +185,9 @@ pub(crate) struct Controls {
     sent: u64,
     left_down: bool,
     right_down: bool,
+    middle_down: bool,
+    /// The right stick's wheel: the notch it is on, and when it last scrolled.
+    wheel: (i8, Option<std::time::Instant>),
     triggers: [bool; 2],
     squeezes: [bool; 2],
 }
@@ -246,14 +257,24 @@ impl Controls {
             right_stick: [0.0; 2],
             left_down: false,
             right_down: false,
+            middle_down: false,
+            wheel: (0, None),
             triggers: [false; 2],
             squeezes: [false; 2],
         })
     }
 
+    /// Where the pointer last put the mouse, in the window's pixels.
+    pub(crate) fn cursor(&self) -> Option<[f64; 2]> {
+        self.cursor
+    }
+
     /// Reads the controllers for the frame shown at `time` and hands the game its pad and pointer.
     /// `panel` is where the window is (None before it is placed), `size` its size in metres and
-    /// `pixels` the game window's.
+    /// `pixels` the game window's. `gui`, in the world with a screen open, is Vivecraft's
+    /// pointer on the screen's quad, which takes its bindings (oculus_defaults.json's
+    /// `/actions/gui`): the right trigger left-clicks, A right-clicks, the right grip
+    /// middle-clicks and the right stick scrolls.
     pub(crate) fn update(
         &mut self,
         session: &xr::Session<xr::Vulkan>,
@@ -262,6 +283,7 @@ impl Controls {
         panel: Option<xr::Posef>,
         size: [f32; 2],
         pixels: [u32; 2],
+        mut gui: Option<GuiMouse<'_>>,
     ) -> xr::Result<()> {
         session.sync_actions(&[xr::ActiveActionSet::new(&self.set)])?;
         let f32_of = |action: &xr::Action<f32>, hand| {
@@ -322,7 +344,23 @@ impl Controls {
         // The pointer, on a screen: the aiming hand's ray on the window.
         let mut events = Vec::new();
         let mut on_window = None;
-        if !world && let Some(aim) = hands[self.pointing] {
+        let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
+            .map(|action| bool_of(action, xr::Path::NULL));
+        let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
+        let vivecraft_gui = !world && gui.is_some();
+        if vivecraft_gui && let Some(gui) = gui.as_mut() {
+            self.pointing = 1;
+            if let Some(at) = gui(&hands) {
+                let moved = self
+                    .cursor
+                    .is_none_or(|c| (c[0] - at[0]).abs() >= 0.5 || (c[1] - at[1]).abs() >= 0.5);
+                if moved {
+                    self.cursor = Some(at);
+                    events.push(Pointer::Moved(at[0], at[1]));
+                }
+                on_window = Some(at);
+            }
+        } else if !world && let Some(aim) = hands[self.pointing] {
             self.scene.laser = Some((self.pointing, 3.0, false));
             if let Some(panel) = panel
                 && let Some((uv, distance)) = math::hit(aim, panel, size)
@@ -344,8 +382,11 @@ impl Controls {
             }
         }
         // Its trigger and grip click on the window; let go anywhere.
-        let left_click = !world && self.triggers[self.pointing];
-        let right_click = !world && self.squeezes[self.pointing];
+        let (left_click, right_click, middle_click) = if vivecraft_gui {
+            (self.triggers[1], a, self.squeezes[1])
+        } else {
+            (!world && self.triggers[self.pointing], !world && self.squeezes[self.pointing], false)
+        };
         if left_click != self.left_down && (!left_click || on_window.is_some()) {
             self.left_down = left_click;
             events.push(Pointer::Left(left_click));
@@ -354,8 +395,34 @@ impl Controls {
             self.right_down = right_click;
             events.push(Pointer::Right(right_click));
         }
+        if middle_click != self.middle_down && (!middle_click || on_window.is_some()) {
+            self.middle_down = middle_click;
+            events.push(Pointer::Middle(middle_click));
+        }
+        // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`): a line as it
+        // tips, then one every 150 ms while it stays tipped.
+        let notch = if !vivecraft_gui {
+            0
+        } else if stick[1][1] > 0.6 {
+            1
+        } else if stick[1][1] < -0.6 {
+            -1
+        } else {
+            0
+        };
+        let now = std::time::Instant::now();
+        if notch == 0 {
+            self.wheel = (0, None);
+        } else if notch != self.wheel.0
+            || self.wheel.1.is_some_and(|t| now.duration_since(t).as_millis() >= 150)
+        {
+            self.wheel = (notch, Some(now));
+            events.push(Pointer::Wheel(f32::from(notch)));
+        }
         // The pad: what the pointer took is not the pad's too.
         let pointer_hand = (!world).then_some(self.pointing);
+        // Vivecraft's GUI took A, the right grip and the right stick too.
+        let (a, stick_right) = if vivecraft_gui { (false, [0.0, 0.0]) } else { (a, stick[1]) };
         let trigger_value = |hand: usize| {
             if pointer_hand == Some(hand) {
                 0.0
@@ -364,9 +431,6 @@ impl Controls {
             }
         };
         let grip = |hand: usize| pointer_hand != Some(hand) && self.squeezes[hand];
-        let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
-            .map(|action| bool_of(action, xr::Path::NULL));
-        let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
         let (axes, buttons) = if world {
             // Vivecraft's in-game layout on Touch controllers (oculus_defaults.json), as the
             // game's pad buttons that do the same: right trigger attacks, A uses, the grips
@@ -395,8 +459,8 @@ impl Controls {
             let axes = Axes {
                 x: stick[0][0],
                 y: -stick[0][1],
-                z: stick[1][0],
-                rz: -stick[1][1],
+                z: stick_right[0],
+                rz: -stick_right[1],
                 ltrigger: trigger_value(0),
                 rtrigger: trigger_value(1),
                 ..Axes::default()

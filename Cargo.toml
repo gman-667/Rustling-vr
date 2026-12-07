@@ -3,6 +3,7 @@ exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-re
 members = [
     "crates/starling-catalog",
     "crates/horizon-xr",
+    "crates/vivecraft",
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
     "crates/horizon-game-discovery",

@@ -17,6 +17,8 @@ ash = "0.38"
 log = "0.4"
 # The VM and activity android-activity keeps, which the loader needs on Android.
 ndk-context = "0.1.1"
+# Vivecraft, ported (LGPL): its settings and its GUI in the room.
+vivecraft = { path = "../vivecraft" }
 horizon-client-render = { path = "../horizon-client-render", default-features = false }
 horizon-client-input = { path = "../horizon-client-input" }
 

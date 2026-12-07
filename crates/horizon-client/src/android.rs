@@ -1149,6 +1149,8 @@ mod input {
             horizon_xr::Pointer::Moved(x, y) => MouseEvent::Moved(x, y),
             horizon_xr::Pointer::Left(down) => MouseEvent::Button(MouseButton::Left, down),
             horizon_xr::Pointer::Right(down) => MouseEvent::Button(MouseButton::Right, down),
+            horizon_xr::Pointer::Middle(down) => MouseEvent::Button(MouseButton::Middle, down),
+            horizon_xr::Pointer::Wheel(lines) => MouseEvent::Wheel(0.0, lines),
         }));
         events
     }

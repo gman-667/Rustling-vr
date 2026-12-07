@@ -169,6 +169,12 @@ struct Run {
     anchor: Option<xr::Vector3f>,
     /// The body's motions: real jumps and crouches (Vivecraft's JumpTracker and SneakTracker).
     body: body::Body,
+    /// Vivecraft's settings and its GUI in the room (`GuiHandler`): the HUD on the wrist, a
+    /// screen on a quad in front of the face.
+    vr_settings: vivecraft::settings::VRSettings,
+    gui: vivecraft::gameplay::screenhandlers::GuiHandler,
+    /// A screen was open over the world last frame.
+    screen_open: bool,
     /// Frames shown with the window and without, for the log.
     shown: u64,
     empty: u64,
@@ -244,6 +250,9 @@ impl Bridge {
             turn_latched: false,
             anchor: None,
             body: body::Body::default(),
+            vr_settings: vivecraft::settings::VRSettings::default(),
+            gui: Default::default(),
+            screen_open: false,
             shown: 0,
             empty: 0,
             reported: std::time::Instant::now(),
@@ -286,14 +295,6 @@ impl Bridge {
 
 /// How far the head may lean from where the player stands, in metres (blocks), before the
 /// player's spot follows it; how far it may go down (crouching) and up.
-/// The wrist HUD: its width, and its middle from the left controller's aim pose (above it, and
-/// back toward the wrist), in metres.
-const HUD_WRIST_WIDTH: f32 = 0.32;
-const HUD_WRIST_UP: f32 = 0.08;
-const HUD_WRIST_BACK: f32 = 0.12;
-/// The HUD ahead of the head (Vivecraft's hudDistance), and its width there.
-const HUD_DISTANCE: f32 = 1.25;
-const HUD_HEAD_WIDTH: f32 = 1.05;
 const DOWN: f32 = 0.8;
 const UP: f32 = 0.2;
 /// One snap turn, in degrees (Vivecraft's worldRotationIncrement).
@@ -314,10 +315,12 @@ struct StereoFrame {
 impl XrFrames for Bridge {
     fn stereo(&mut self) -> Option<[xr_bridge::Eye; 2]> {
         let run = self.run.as_mut()?;
-        if !run.running || !input::world_view() {
+        if !run.running {
             input::set_head_look(None);
             run.anchor = None;
             run.body = body::Body::default();
+            run.gui = Default::default();
+            run.screen_open = false;
             return None;
         }
         let blend = self.opened.blend;
@@ -400,7 +403,44 @@ impl XrFrames for Bridge {
     }
 }
 
+/// A pose in Vivecraft's room (OpenXR's LOCAL space has the same axes).
+fn device_pose(pose: xr::Posef) -> vivecraft::utils::math::DevicePose {
+    let (p, q) = (pose.position, pose.orientation);
+    vivecraft::utils::math::DevicePose {
+        position: vivecraft::Vec3::new(p.x, p.y, p.z),
+        rotation: vivecraft::Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize(),
+    }
+}
+
+/// What Vivecraft's GUI reads of the headset: the head and the controllers (Vivecraft's
+/// controller 0 is the main hand, the right one unless `reverseHands`).
+fn gui_context(
+    head: xr::Posef,
+    hands: &[Option<xr::Posef>; 2],
+    reverse_hands: bool,
+) -> vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
+    let (main, off) = if reverse_hands { (0, 1) } else { (1, 0) };
+    vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
+        hmd: device_pose(head),
+        controllers: [hands[main].map(device_pose), hands[off].map(device_pose)],
+        play_area: None,
+        in_menu_room: false,
+        has_level: true,
+        hit_block: None,
+        slim: false,
+        sneaking: false,
+        keyboard_showing: false,
+    }
+}
+
 impl Run {
+    fn gui_context(
+        &self,
+        head: xr::Posef,
+    ) -> vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
+        gui_context(head, &self.controls.scene.hands, self.vr_settings.reverse_hands)
+    }
+
     /// Begins a stereo frame: waits for the headset, turns the view, reads the controllers and
     /// locates the eyes, in the game's world axes.
     fn begin_stereo(
@@ -417,11 +457,53 @@ impl Run {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
-        if let Err(err) = self.controls.update(&self.session, &self.local, time, None, [1.0, 1.0], [1, 1]) {
+        // Vivecraft's GUI: a screen opening over the world goes on a quad in front of the face
+        // (`GuiHandler.onScreenChanged`), and the right hand's ray on it is the mouse.
+        let screen_open = !input::world_view();
+        let pixels = self
+            .stereo
+            .as_ref()
+            .map_or([4128, 2208], |s| [s.eyes[0].width, s.eyes[0].height]);
+        let aspect = pixels[1] as f32 / pixels[0].max(1) as f32;
+        let head_now = self.view.locate(&self.local, time).ok().filter(|h| {
+            h.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+        });
+        if let Some(head) = head_now {
+            let ctx = self.gui_context(head.pose);
+            if screen_open != self.screen_open {
+                let (previous, new) = if screen_open {
+                    (None, Some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other))
+                } else {
+                    (Some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other), None)
+                };
+                self.gui.on_screen_changed(&mut self.vr_settings, &ctx, previous, new, true);
+                self.screen_open = screen_open;
+            }
+        }
+        let gui = &mut self.gui;
+        let settings = &self.vr_settings;
+        let reverse = settings.reverse_hands;
+        let mut gui_mouse = |hands: &[Option<xr::Posef>; 2]| {
+            let head = head_now?;
+            let mut ctx = gui_context(head.pose, hands, reverse);
+            ctx.sneaking = false;
+            gui.process_gui(settings, &ctx, true, pixels, aspect)
+        };
+        if let Err(err) = self.controls.update(
+            &self.session,
+            &self.local,
+            time,
+            None,
+            [1.0, 1.0],
+            pixels,
+            screen_open.then_some(&mut gui_mouse as input::GuiMouse<'_>),
+        ) {
             log::debug!("Starling VR: controllers: {err}");
         }
-        // The right stick snap-turns.
-        let x = self.controls.right_stick[0];
+        // The right stick snap-turns (Vivecraft's rotateLeft/Right, in-game bindings only).
+        let x = if screen_open { 0.0 } else { self.controls.right_stick[0] };
         if !self.turn_latched && x.abs() > 0.7 {
             self.turn = (self.turn + SNAP * x.signum()).rem_euclid(360.0);
             self.turn_latched = true;
@@ -486,18 +568,19 @@ impl Run {
             },
         )
         .x;
-        // The HUD: on the left wrist (Vivecraft's HUDLock.WRIST), or ahead of the head while
-        // the left controller is not tracked.
-        let (hud_centre, hud_width) = match self.controls.scene.hands[0] {
-            Some(wrist) => (
-                math::transform(wrist, xr::Vector3f { x: 0.0, y: HUD_WRIST_UP, z: HUD_WRIST_BACK }),
-                HUD_WRIST_WIDTH,
-            ),
-            None => (
-                math::transform(head.pose, xr::Vector3f { x: 0.0, y: 0.0, z: -HUD_DISTANCE }),
-                HUD_HEAD_WIDTH,
-            ),
-        };
+        // The GUI's quad (`GuiHandler.applyGUIModelView`): the screen where it opened, else
+        // the HUD on the left wrist (`HUDLock.WRIST`, Vivecraft's default).
+        let mut ctx = self.gui_context(head.pose);
+        ctx.sneaking = body::body_motion().sneak;
+        let quad = self.gui.apply_gui_model_view(
+            &mut self.vr_settings,
+            &ctx,
+            screen_open.then_some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other),
+        );
+        let cursor = (screen_open && self.gui.controller_mouse_valid)
+            .then_some(self.controls.cursor())
+            .flatten()
+            .map(|[x, y]| [(x / f64::from(pixels[0])) as f32, (y / f64::from(pixels[1])) as f32]);
         let hand_poses = self.controls.scene.hands.map(|pose| {
             let pose = pose?;
             let r = math::multiply(world, pose.orientation);
@@ -530,10 +613,24 @@ impl Run {
                     view.fov.angle_down.tan(),
                 ],
                 side: if i == 0 { -half } else { half },
-                hud: {
-                    let centre = math::inverse_transform(view.pose, hud_centre);
-                    ([centre.x, centre.y, centre.z], hud_width)
-                },
+                gui: quad.map(|quad| {
+                    let p = quad.position;
+                    let centre =
+                        math::inverse_transform(view.pose, xr::Vector3f { x: p.x, y: p.y, z: p.z });
+                    let r = quad.rotation;
+                    let rotation = math::multiply(
+                        math::conjugate(view.pose.orientation),
+                        xr::Quaternionf { x: r.x, y: r.y, z: r.z, w: r.w },
+                    );
+                    let size = quad.size(aspect);
+                    xr_bridge::GuiPanel {
+                        rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
+                        centre: [centre.x, centre.y, centre.z],
+                        size: [size.x, size.y],
+                        alpha: quad.alpha,
+                        cursor,
+                    }
+                }),
                 hands: hand_poses,
             }
         });
@@ -761,6 +858,7 @@ impl Run {
             self.panel,
             panel_size,
             [size.width, size.height],
+            None,
         ) {
             log::debug!("Starling VR: controllers: {err}");
         }

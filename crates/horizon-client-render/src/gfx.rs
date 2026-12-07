@@ -419,6 +419,7 @@ mod hdr_start;
 mod hdr_stats;
 pub(crate) mod hud_coverage;
 mod in_flight;
+mod xr_gui;
 mod terrain_source;
 pub use hdr::{Calibration as HdrCalibration, Output as HdrOutput};
 pub use output::{DisplayReading, EffectiveOutput, FrameConfiguration, FrameRequest};
@@ -1256,6 +1257,11 @@ pub struct Renderer {
     /// Starling VR: the right controller's pose (camera-relative, the game's axes) while an
     /// eye is drawn: the held item and arm are drawn there.
     xr_hand: Option<Mat4>,
+    /// Starling VR: the eye being drawn (0 left, 1 right), its GUI quad, and the GUI's
+    /// picture (Vivecraft's guiFramebuffer).
+    xr_eye_index: usize,
+    xr_panel: Option<crate::xr_bridge::GuiPanel>,
+    xr_gui: Option<xr_gui::XrGui>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -2248,7 +2254,6 @@ pub fn dx12_shader_cache(home: &std::path::Path) -> std::path::PathBuf {
 pub fn vulkan_pipeline_cache(home: &std::path::Path) -> std::path::PathBuf {
     home.join("cache").join("vulkan-pipelines.bin")
 }
-
 /// The window's display connection, so the OpenGL backend creates its EGL
 /// display from the X11 or Wayland connection the window lives on. Without
 /// one, wgpu-hal falls back to `EGL_MESA_platform_surfaceless`, whose configs
@@ -2279,36 +2284,6 @@ fn lens_offset(projection: &Mat4) -> Mat4 {
         glam::Vec4::new(-xo, -yo, 1.0, 0.0),
         glam::Vec4::W,
     )
-}
-/// Starling VR: where the HUD shows in an eye's picture of `width` x `height` pixels: its
-/// panel (`Eye::hud`, the window's shape) as the eye sees it, so both eyes see it where it is
-/// (on the wrist, or ahead) instead of over the whole view. None when the eye can't see it.
-fn xr_hud_panel(eye: &crate::xr_bridge::Eye, width: u32, height: u32) -> Option<[f32; 4]> {
-    let [l, r, u, d] = eye.tangents;
-    let ([cx, cy, cz], panel) = eye.hud;
-    if cz > -0.05 {
-        return None;
-    }
-    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
-    let half_w = panel * 0.5;
-    let half_h = half_w * h / w;
-    let depth = -cz;
-    let fx = |x: f32| (x / depth - l) / (r - l) * w;
-    let fy = |y: f32| (u - y / depth) / (u - d) * h;
-    let (x0, x1) = (fx(cx - half_w), fx(cx + half_w));
-    let (y0, y1) = (fy(cy + half_h), fy(cy - half_h));
-    // A viewport may reach past the picture (wgpu allows up to twice the largest texture each
-    // way): a panel partly out of view is cut at the edge, the same in both eyes.
-    let reach = 8192.0;
-    (x1 - x0 >= 1.0
-        && y1 - y0 >= 1.0
-        && x1 - x0 <= reach
-        && y1 - y0 <= reach
-        && x0 > -reach
-        && y0 > -reach
-        && x1 < reach
-        && y1 < reach)
-        .then_some([x0, y0, x1 - x0, y1 - y0])
 }
 /// The backends to open a device on, each tried in turn until one gives a
 /// device. `api` is the player's choice (`GraphicsApi::with_env` applied);
@@ -5431,6 +5406,9 @@ impl Renderer {
             offscreen,
             xr_eye: None,
             xr_hand: None,
+            xr_eye_index: 0,
+            xr_panel: None,
+            xr_gui: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8410,10 +8388,8 @@ impl Renderer {
                             glam::Vec3::from(offset),
                         )
                     });
-                    self.hud.viewport = Some(
-                        xr_hud_panel(eye, self.config.width, self.config.height)
-                            .unwrap_or([0.0; 4]),
-                    );
+                    self.xr_eye_index = index;
+                    self.xr_panel = eye.gui;
                     rendered = self.draw_frame(frame, None, self.output);
                     if rendered.is_err() {
                         break;
@@ -8421,7 +8397,7 @@ impl Renderer {
                 }
                 self.xr_eye = None;
                 self.xr_hand = None;
-                self.hud.viewport = None;
+                self.xr_panel = None;
                 rendered
             }
             (None, None) => self.draw_frame(frame, None, self.output),
@@ -8741,6 +8717,7 @@ impl Renderer {
                 })
         });
         if frame.menu_blur_cache
+            && self.xr_eye.is_none()
             && fg_frames.is_none()
             && checks.is_none()
             && frame.menu_blur.is_some_and(|r| self.has_menu_blur_cache(r))
@@ -12864,6 +12841,44 @@ impl Renderer {
     }
 }
 impl Renderer {
+    /// Starling VR: the HUD and the open screen, drawn as on the flat window into the GUI's
+    /// picture, then that on Vivecraft's quad in this eye (`GameRenderer.renderGuiLayer`).
+    fn draw_xr_gui(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        target: &wgpu::TextureView,
+        projection: Mat4,
+    ) {
+        let Some(panel) = self.xr_panel else { return };
+        let size = [self.config.width, self.config.height];
+        let format = self.output.frame.overlay_format;
+        if self.xr_gui.as_ref().is_none_or(|g| g.format() != format) {
+            self.xr_gui = Some(xr_gui::XrGui::new(&self.device, format));
+        }
+        let Some(gui) = self.xr_gui.as_mut() else { return };
+        let picture = gui.begin(&self.device, encoder, size);
+        self.hud.draw_range(
+            encoder,
+            picture,
+            None,
+            &self.depth,
+            frame.hud,
+            size,
+            0..frame.hud.vertices.len() as u32,
+            None,
+        );
+        gui.draw(
+            &self.queue,
+            encoder,
+            target,
+            self.xr_eye_index,
+            projection,
+            &panel,
+            frame.hud.scale,
+            1.0,
+        );
+    }
     /// A frame of a paused menu from the blurred frame `MenuBlur::keep` kept: that frame, then
     /// the menu over it, with the section copies and HUD uploads of the frame, submitted and
     /// presented as `draw_frame` presents a plain one. The world and the blur are not drawn.
@@ -13256,6 +13271,14 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
             let first = overlay.first_crosshair;
             pass.draw(0..4, first..first + overlay.crosshair);
+        }
+        // Starling VR: the GUI goes into its own picture, and that on its quad in the room.
+        if let Some(eye) = self.xr_eye {
+            self.draw_xr_gui(encoder, frame, hud_target, eye.projection);
+            if overlay.real {
+                self.own_timing = timing;
+            }
+            return readback;
         }
         let menu_blur = frame
             .menu_blur
