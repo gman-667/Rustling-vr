@@ -353,7 +353,7 @@ impl GuiHandler {
 }
 
 /// `onScreenChanged`'s orientation for a quad `d` from the head: turned to face it.
-fn facing(d: Vec3) -> Quat {
+pub(crate) fn facing(d: Vec3) -> Quat {
     let f = (d.y / d.length()).asin();
     let f1 = std::f32::consts::PI + d.x.atan2(d.z);
     rotation_y(f1) * rotation_x(f)

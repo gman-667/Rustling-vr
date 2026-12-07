@@ -3,4 +3,5 @@
 //! click does); Starling draws them with its own vanilla widgets and sends the clicks back.
 
 pub mod framework;
+pub mod gui_radial;
 pub mod settings;
