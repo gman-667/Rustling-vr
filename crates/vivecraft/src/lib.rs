@@ -9,6 +9,7 @@
 //! LOCAL/STAGE space alike: metres, y up, the player facing -z at rotation 0.
 
 pub mod gameplay;
+pub mod gui;
 pub mod settings;
 pub mod utils;
 

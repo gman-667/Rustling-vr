@@ -11,6 +11,8 @@ use std::str::FromStr;
 /// `OptionEnum`: an enum setting, saved by its Java name.
 pub trait OptionEnum: Copy + Sized + 'static {
     const VALUES: &'static [Self];
+    /// The Java class's simple name (`getLangKey` uses it).
+    const CLASS: &'static str;
     fn name(self) -> &'static str;
     /// `getNext` / the button that cycles it.
     fn next(self) -> Self {
@@ -29,6 +31,7 @@ macro_rules! option_enum {
         pub enum $name { $($variant),+ }
         impl OptionEnum for $name {
             const VALUES: &'static [Self] = &[$(Self::$variant),+];
+            const CLASS: &'static str = stringify!($name);
             fn name(self) -> &'static str {
                 match self { $(Self::$variant => $java),+ }
             }
@@ -276,7 +279,7 @@ settings! {
         reverse_shooting_eye: bool = false => "reverseShootingEye",
         world_scale: f32 = 1.0 => "worldScale",
         world_rotation: f32 = 0.0 => "worldRotation",
-        world_rotation_increment: f32 = 45.0 => "worldRotationIncrement",
+        world_rotation_increment: f32 = 45.0 => "vrWorldRotationIncrement",
         x_sensitivity: f32 = 1.0 => "xSensitivity",
         y_sensitivity: f32 = 1.0 => "ySensitivity",
         keyhole_x: f32 = 15.0 => "keyholeX",
@@ -295,15 +298,15 @@ settings! {
         inertia_factor: InertiaFactor = InertiaFactor::Normal => "inertiaFactor",
         walk_up_blocks: bool = true => "walkUpBlocks",
         simulate_falling: bool = true => "simulateFalling",
-        weapon_collision: WeaponCollision = WeaponCollision::Auto => "weaponCollision",
+        weapon_collision: WeaponCollision = WeaponCollision::Auto => "weaponCollisionNew",
         movement_speed_multiplier: f32 = 1.0 => "movementSpeedMultiplier",
         vr_free_move_mode: FreeMove = FreeMove::Controller => "vrFreeMoveMode",
-        vr_limited_survival_teleport: bool = true => "vrLimitedSurvivalTeleport",
-        vr_teleport_up_limit: i32 = 1 => "vrTeleportUpLimit",
-        vr_teleport_down_limit: i32 = 4 => "vrTeleportDownLimit",
-        vr_teleport_horiz_limit: i32 = 16 => "vrTeleportHorizLimit",
+        vr_limited_survival_teleport: bool = true => "limitedTeleport",
+        vr_teleport_up_limit: i32 = 1 => "teleportLimitUp",
+        vr_teleport_down_limit: i32 = 4 => "teleportLimitDown",
+        vr_teleport_horiz_limit: i32 = 16 => "teleportLimitHoriz",
         seated: bool = false => "seated",
-        seated_use_hmd: bool = false => "seatedUseHMD",
+        seated_use_hmd: bool = false => "seatedhmd",
         jump_threshold: f32 = 0.05 => "jumpThreshold",
         sneak_threshold: f32 = 0.4 => "sneakThreshold",
         crawl_threshold: f32 = 0.82 => "crawlThreshold",
@@ -316,7 +319,7 @@ settings! {
         physical_gui_enabled: bool = false => "physicalGuiEnabled",
         walk_multiplier: f32 = 1.0 => "walkMultiplier",
         allow_crawling: bool = true => "allowCrawling",
-        vr_show_blue_circle_buddy: bool = true => "vrShowBlueCircleBuddy",
+        vr_show_blue_circle_buddy: bool = true => "bcbOn",
         vehicle_rotation: bool = true => "vehicleRotation",
         analog_movement: bool = true => "analogMovement",
         auto_sprint: bool = true => "autoSprint",
@@ -326,10 +329,10 @@ settings! {
         seated_free_move: bool = false => "seatedFreeMove",
         force_standing_free_move: bool = false => "forceStandingFreeMove",
         use_fsaa: bool = true => "useFsaa",
-        use_fov_reduction: bool = false => "useFOVReduction",
+        use_fov_reduction: bool = false => "fovReduction",
         fov_redutionc_offset: f32 = 0.1 => "fovRedutioncOffset",
         fov_reduction_min: f32 = 0.25 => "fovReductionMin",
-        vr_use_stencil: bool = true => "vrUseStencil",
+        vr_use_stencil: bool = true => "stencilOn",
         inside_block_solid_color: bool = false => "insideBlockSolidColor",
         render_scale_factor: f32 = 1.0 => "renderScaleFactor",
         display_mirror_mode: MirrorMode = MirrorMode::Cropped => "displayMirrorMode",
@@ -356,7 +359,7 @@ settings! {
         hand_camera_res_scale: f32 = 1.0 => "handCameraResScale",
         mixed_reality_render_camera_model: bool = true => "mixedRealityRenderCameraModel",
         vr_touch_hotbar: bool = true => "vrTouchHotbar",
-        hud_scale: f32 = 1.0 => "hudScale",
+        hud_scale: f32 = 1.0 => "headHudScale",
         hud_distance: f32 = 1.25 => "hudDistance",
         hud_pitch_offset: f32 = -2.0 => "hudPitchOffset",
         hud_yaw_offset: f32 = 0.0 => "hudYawOffset",
@@ -383,6 +386,9 @@ settings! {
         chat_notification_sound: String = "block.note_block.bell".into() => "chatNotificationSound",
         gui_appear_over_block: bool = true => "guiAppearOverBlock",
         float_inventory: bool = true => "floatInventory",
+        // @Deprecated fields: Minecraft's own hideGui and fov, kept in VR's file.
+        hide_gui: bool = false => "hideGUI",
+        mono_fov: f32 = 70.0 => "monoFOV",
     }
     arrays {
         vr_quick_commands: [String; 12] = strings([
@@ -398,7 +404,7 @@ settings! {
             "take this!",
             "thank you!",
             "praise the sun!",
-        ]) => "vrQuickCommands",
+        ]) => "QUICKCOMMAND",
         vr_radial_items: [String; 8] = strings([
             "key.drop",
             "key.chat",
@@ -408,8 +414,8 @@ settings! {
             "vivecraft.key.togglePlayerList",
             "vivecraft.key.rotateLeft",
             "vivecraft.key.quickTorch",
-        ]) => "vrRadialItems",
-        vr_radial_items_alt: [String; 8] = strings(["", "", "", "", "", "", "", ""]) => "vrRadialItemsAlt",
+        ]) => "RADIAL",
+        vr_radial_items_alt: [String; 8] = strings(["", "", "", "", "", "", "", ""]) => "RADIALALT",
     }
 }
 
@@ -431,7 +437,7 @@ mod tests {
 
     #[test]
     fn unknown_lines_are_kept() {
-        let s = VRSettings::load("someNewOption:3\nhudScale:0.5\n");
+        let s = VRSettings::load("someNewOption:3\nheadHudScale:0.5\n");
         assert_eq!(s.hud_scale, 0.5);
         assert!(s.save().contains("someNewOption:3"));
     }
