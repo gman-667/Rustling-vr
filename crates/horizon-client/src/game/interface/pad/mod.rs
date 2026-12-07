@@ -894,6 +894,16 @@ impl Game<'_> {
 
     /// The right stick turns the view, once per frame (`Entity.turn`).
     pub(super) fn pad_look(&mut self, seconds: f32) {
+        // Starling VR: in the world the player faces where the headset looks.
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        if !self.pad_in_menu()
+            && self.player.is_some()
+            && let Some((yaw, pitch)) = horizon_xr::head_look()
+        {
+            let turn = (yaw - self.yaw + 180.0).rem_euclid(360.0) - 180.0;
+            self.turn_player(f64::from(turn / 0.15), f64::from((pitch - self.pitch) / 0.15));
+            return;
+        }
         let settings = &self.settings.controller;
         if !settings.enabled
             || self.pad_in_menu()

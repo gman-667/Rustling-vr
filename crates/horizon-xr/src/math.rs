@@ -40,6 +40,16 @@ fn conjugate(q: Quaternionf) -> Quaternionf {
     }
 }
 
+/// The rotation `b` followed by `a` (the Hamilton product a * b).
+pub fn multiply(a: Quaternionf, b: Quaternionf) -> Quaternionf {
+    Quaternionf {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
 /// `p` turned by the unit quaternion `q`.
 pub fn rotate(q: Quaternionf, p: Vector3f) -> Vector3f {
     let u = v(q.x, q.y, q.z);

@@ -22,7 +22,7 @@ use ash::vk::{self, Handle};
 use horizon_client_render::xr_bridge::{self, XrFrames};
 use openxr as xr;
 
-pub use input::{Pointer, XrPad, pad, set_world_view, take_pointer};
+pub use input::{Pointer, XrPad, head_look, pad, set_world_view, take_pointer};
 
 /// How far in front of the player the window floats, and how wide it is, in metres.
 const DISTANCE: f32 = 1.6;
@@ -153,6 +153,15 @@ struct Run {
     hands_failed: bool,
     /// The frame begun and drawn, waiting for the game's submit to end it.
     pending: Option<xr::Time>,
+    /// The world in stereo: each eye's swapchain and the frame being drawn.
+    stereo: Option<Stereo>,
+    stereo_frame: Option<StereoFrame>,
+    /// The snap turns so far, in degrees: the game's yaw the headset's forward faces.
+    turn: f32,
+    turn_latched: bool,
+    /// Where the player's head is taken to be, in the LOCAL space: leaning moves the eyes from
+    /// it, up to `LEAN`; further, it follows.
+    anchor: Option<xr::Vector3f>,
     /// Frames shown with the window and without, for the log.
     shown: u64,
     empty: u64,
@@ -222,6 +231,11 @@ impl Bridge {
             hands: None,
             hands_failed: false,
             pending: None,
+            stereo: None,
+            stereo_frame: None,
+            turn: 0.0,
+            turn_latched: false,
+            anchor: None,
             shown: 0,
             empty: 0,
             reported: std::time::Instant::now(),
@@ -262,7 +276,50 @@ impl Bridge {
     }
 }
 
+/// How far the head may lean from where the player stands, in metres (blocks), before the
+/// player's spot follows it; how far it may go down (crouching) and up.
+const LEAN: f32 = 0.3;
+const DOWN: f32 = 0.8;
+const UP: f32 = 0.2;
+/// One snap turn, in degrees.
+const SNAP: f32 = 30.0;
+
+/// The eyes' swapchains, the size of the game's picture.
+struct Stereo {
+    eyes: Vec<Window>,
+}
+
+/// A stereo frame being drawn: begun, its eyes located.
+struct StereoFrame {
+    time: xr::Time,
+    views: Vec<xr::View>,
+    eye: usize,
+}
+
 impl XrFrames for Bridge {
+    fn stereo(&mut self) -> Option<[xr_bridge::Eye; 2]> {
+        let run = self.run.as_mut()?;
+        if !run.running || !input::world_view() {
+            input::set_head_look(None);
+            run.anchor = None;
+            return None;
+        }
+        let blend = self.opened.blend;
+        match run.begin_stereo(blend) {
+            Ok(eyes) => eyes,
+            Err(err) => {
+                log::warn!("Starling VR: stereo frame: {err}");
+                None
+            }
+        }
+    }
+
+    fn set_eye(&mut self, eye: usize) {
+        if let Some(frame) = self.run.as_mut().and_then(|r| r.stereo_frame.as_mut()) {
+            frame.eye = eye;
+        }
+    }
+
     fn record(
         &mut self,
         device: &wgpu::Device,
@@ -285,6 +342,15 @@ impl XrFrames for Bridge {
         self.events();
         let blend = self.opened.blend;
         let Some(run) = self.run.as_mut() else { return false };
+        if run.stereo_frame.is_some() {
+            return match run.record_eye(device, encoder, image) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::warn!("Starling VR: eye: {err}");
+                    false
+                }
+            };
+        }
         if !run.running {
             // Not shown: keep the game from spinning.
             std::thread::sleep(Duration::from_millis(20));
@@ -302,6 +368,15 @@ impl XrFrames for Bridge {
     fn submitted(&mut self) {
         let blend = self.opened.blend;
         if let Some(run) = self.run.as_mut()
+            && run.stereo_frame.is_some()
+        {
+            if let Err(err) = run.end_eye(blend) {
+                log::warn!("Starling VR: end eye: {err}");
+                run.stereo_frame = None;
+            }
+            return;
+        }
+        if let Some(run) = self.run.as_mut()
             && let Err(err) = run.end(blend)
         {
             log::warn!("Starling VR: end frame: {err}");
@@ -310,6 +385,238 @@ impl XrFrames for Bridge {
 }
 
 impl Run {
+    /// Begins a stereo frame: waits for the headset, turns the view, reads the controllers and
+    /// locates the eyes, in the game's world axes.
+    fn begin_stereo(
+        &mut self,
+        blend: xr::EnvironmentBlendMode,
+    ) -> xr::Result<Option<[xr_bridge::Eye; 2]>> {
+        // A frame left begun (a draw that failed between the eyes) ends first.
+        if let Some(frame) = self.stereo_frame.take() {
+            self.stream.end(frame.time, blend, &[])?;
+        }
+        if let Some(time) = self.pending.take() {
+            self.stream.end(time, blend, &[])?;
+        }
+        let state = self.waiter.wait()?;
+        self.stream.begin()?;
+        let time = state.predicted_display_time;
+        if let Err(err) = self.controls.update(&self.session, &self.local, time, None, [1.0, 1.0], [1, 1]) {
+            log::debug!("Starling VR: controllers: {err}");
+        }
+        // The right stick snap-turns.
+        let x = self.controls.right_stick[0];
+        if !self.turn_latched && x.abs() > 0.7 {
+            self.turn = (self.turn + SNAP * x.signum()).rem_euclid(360.0);
+            self.turn_latched = true;
+        } else if x.abs() < 0.3 {
+            self.turn_latched = false;
+        }
+        let (flags, views) =
+            self.session
+                .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &self.local)?;
+        let head = self.view.locate(&self.local, time)?;
+        let valid = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+        if views.len() < 2
+            || !flags.contains(xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID)
+            || !head.location_flags.contains(valid)
+        {
+            self.stream.end(time, blend, &[])?;
+            return Ok(None);
+        }
+        // The player's spot follows the head past a lean.
+        let h = head.pose.position;
+        let mut anchor = self.anchor.unwrap_or(h);
+        let (dx, dz) = (h.x - anchor.x, h.z - anchor.z);
+        let lean = (dx * dx + dz * dz).sqrt();
+        if lean > LEAN {
+            let k = (lean - LEAN) / lean;
+            anchor.x += dx * k;
+            anchor.z += dz * k;
+        }
+        anchor.y = anchor.y.clamp(h.y - UP, h.y + DOWN);
+        self.anchor = Some(anchor);
+        // The headset's LOCAL space in the game's axes: turned about y so its forward (-z)
+        // faces the game's yaw `turn` (yaw 0 faces +z, yaw 90 faces -x).
+        let phi = std::f32::consts::PI - self.turn.to_radians();
+        let world = xr::Quaternionf {
+            x: 0.0,
+            y: (phi * 0.5).sin(),
+            z: 0.0,
+            w: (phi * 0.5).cos(),
+        };
+        let eyes = [0, 1].map(|i| {
+            let view = &views[i];
+            let rotation = math::multiply(world, view.pose.orientation);
+            let p = view.pose.position;
+            let offset = math::rotate(
+                world,
+                xr::Vector3f {
+                    x: p.x - anchor.x,
+                    y: p.y - anchor.y,
+                    z: p.z - anchor.z,
+                },
+            );
+            xr_bridge::Eye {
+                rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
+                offset: [offset.x, offset.y, offset.z],
+                tangents: [
+                    view.fov.angle_left.tan(),
+                    view.fov.angle_right.tan(),
+                    view.fov.angle_up.tan(),
+                    view.fov.angle_down.tan(),
+                ],
+            }
+        });
+        // Where the head looks, as the game's yaw and pitch, for the player to face it.
+        let forward = math::rotate(head.pose.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
+        let yaw = self.turn - (-forward.x).atan2(-forward.z).to_degrees();
+        let pitch = -forward.y.clamp(-1.0, 1.0).asin().to_degrees();
+        input::set_head_look(Some(((yaw + 180.0).rem_euclid(360.0) - 180.0, pitch)));
+        self.stereo_frame = Some(StereoFrame {
+            time,
+            views,
+            eye: 0,
+        });
+        Ok(Some(eyes))
+    }
+
+    /// Copies the eye the game just drew into its swapchain (and, with the second, draws the
+    /// controllers).
+    fn record_eye(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        image: &wgpu::Texture,
+    ) -> xr::Result<()> {
+        let size = image.size();
+        if !self.stereo.as_ref().is_some_and(|s| {
+            s.eyes[0].width == size.width && s.eyes[0].height == size.height
+        }) {
+            self.stereo = None;
+            let (raw, format) = pick_format(&self.session)?;
+            let mut eyes = Vec::new();
+            for eye in 0..2 {
+                let swapchain = self.session.create_swapchain(&xr::SwapchainCreateInfo {
+                    create_flags: xr::SwapchainCreateFlags::EMPTY,
+                    usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                        | xr::SwapchainUsageFlags::SAMPLED,
+                    format: raw,
+                    sample_count: 1,
+                    width: size.width,
+                    height: size.height,
+                    face_count: 1,
+                    array_size: 1,
+                    mip_count: 1,
+                })?;
+                let images = swapchain
+                    .enumerate_images()?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, raw)| wrap(device, raw, format, size.width, size.height, 100 + eye * 10 + i))
+                    .collect();
+                eyes.push(Window {
+                    swapchain,
+                    images,
+                    format,
+                    width: size.width,
+                    height: size.height,
+                });
+            }
+            log::info!("Starling VR: eyes {}x{} as {format:?}", size.width, size.height);
+            self.stereo = Some(Stereo { eyes });
+        }
+        let Some(frame) = &self.stereo_frame else { return Ok(()) };
+        let (eye, time) = (frame.eye.min(1), frame.time);
+        let Some(stereo) = self.stereo.as_mut() else { return Ok(()) };
+        let window = &mut stereo.eyes[eye];
+        let index = window.swapchain.acquire_image()?;
+        window.swapchain.wait_image(xr::Duration::INFINITE)?;
+        let target = &window.images[index as usize];
+        let format = window.format;
+        if !self.blit.as_ref().is_some_and(|b| b.fits(image, format)) {
+            self.blit = Some(Blit::new(device, image, format));
+        }
+        if let Some(blit) = &self.blit {
+            blit.record(device, encoder, image, target, None);
+        }
+        if eye == 1 {
+            if self.hands.is_none() && !self.hands_failed {
+                match pick_format(&self.session)
+                    .and_then(|(raw, format)| hands::Hands::new(&self.session, device, raw, format))
+                {
+                    Ok(hands) => self.hands = Some(hands),
+                    Err(err) => {
+                        log::warn!("Starling VR: no controllers drawn: {err}");
+                        self.hands_failed = true;
+                    }
+                }
+            }
+            if let Some(hands) = &mut self.hands
+                && let Err(err) =
+                    hands.record(&self.session, &self.local, time, device, encoder, &self.controls.scene)
+            {
+                log::debug!("Starling VR: controllers: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives an eye back to the runtime once the game submitted it; after the second, shows the
+    /// frame.
+    fn end_eye(&mut self, blend: xr::EnvironmentBlendMode) -> xr::Result<()> {
+        let Some(frame) = &self.stereo_frame else { return Ok(()) };
+        let eye = frame.eye.min(1);
+        if let Some(stereo) = self.stereo.as_mut() {
+            stereo.eyes[eye].swapchain.release_image()?;
+        }
+        if eye == 0 {
+            return Ok(());
+        }
+        let Some(frame) = self.stereo_frame.take() else { return Ok(()) };
+        let Some(stereo) = self.stereo.as_ref() else {
+            return self.stream.end(frame.time, blend, &[]);
+        };
+        let views: Vec<_> = stereo
+            .eyes
+            .iter()
+            .zip(&frame.views)
+            .map(|(eye, view)| {
+                xr::CompositionLayerProjectionView::new()
+                    .pose(view.pose)
+                    .fov(view.fov)
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&eye.swapchain)
+                            .image_rect(xr::Rect2Di {
+                                offset: xr::Offset2Di { x: 0, y: 0 },
+                                extent: xr::Extent2Di {
+                                    width: eye.width as i32,
+                                    height: eye.height as i32,
+                                },
+                            }),
+                    )
+            })
+            .collect();
+        let world = xr::CompositionLayerProjection::new()
+            .space(&self.local)
+            .views(&views);
+        self.shown += 1;
+        let drawn = match &mut self.hands {
+            Some(hands) => hands.release()?,
+            None => false,
+        };
+        let Some(hands) = self.hands.as_ref().filter(|_| drawn) else {
+            return self.stream.end(frame.time, blend, &[&world]);
+        };
+        let hand_views = hands.views();
+        let controllers = xr::CompositionLayerProjection::new()
+            .space(&self.local)
+            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+            .views(&hand_views);
+        self.stream.end(frame.time, blend, &[&world, &controllers])
+    }
+
     /// Waits for the headset's frame, reads the controllers and copies the game's picture into
     /// the window. True when the frame waits for [`Run::end`] after the game's submit.
     fn frame(

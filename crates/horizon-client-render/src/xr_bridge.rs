@@ -8,8 +8,28 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// One eye of a stereo frame, in the game's world axes (Minecraft's: y up, yaw 0 facing +z).
+#[derive(Clone, Copy, Debug)]
+pub struct Eye {
+    /// The eye's orientation, a unit quaternion (x, y, z, w).
+    pub rotation: [f32; 4],
+    /// Where the eye is from the game's camera, in blocks (the player leaning, and half the
+    /// distance between the eyes).
+    pub offset: [f32; 3],
+    /// The tangents of the lens's half angles: left (negative), right, up, down (negative).
+    pub tangents: [f32; 4],
+}
+
 /// What takes the frames: horizon-xr's OpenXR session.
 pub trait XrFrames: Send {
+    /// Whether this frame is drawn once per eye (the player is in the world, no screen open):
+    /// then begins the headset's frame and returns the eyes, and the renderer draws the world
+    /// from each in turn (`set_eye` before each, `record` and `submitted` for each).
+    fn stereo(&mut self) -> Option<[Eye; 2]> {
+        None
+    }
+    /// The eye the next `record` draws.
+    fn set_eye(&mut self, _eye: usize) {}
     /// The frame's finished `image` (the size of the game's window, its format the window's) and
     /// the encoder that drew it, still open. Records whatever puts it into the headset's view and
     /// returns whether it did: only then does `submitted` follow.
@@ -52,6 +72,25 @@ pub(crate) fn record(
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .is_some_and(|frames| frames.record(device, encoder, image))
+}
+
+/// `XrFrames::stereo` of the installed frames: None with none.
+pub(crate) fn stereo() -> Option<[Eye; 2]> {
+    if !active() {
+        return None;
+    }
+    FRAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|frames| frames.stereo())
+}
+
+/// `XrFrames::set_eye` of the installed frames.
+pub(crate) fn set_eye(eye: usize) {
+    if let Some(frames) = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        frames.set_eye(eye);
+    }
 }
 
 /// `XrFrames::submitted` of the installed frames.

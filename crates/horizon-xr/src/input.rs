@@ -59,6 +59,23 @@ pub fn set_world_view(world: bool) {
     shared().world = world;
 }
 
+/// Whether the game is in the world, with no screen open.
+pub(crate) fn world_view() -> bool {
+    shared().world
+}
+
+/// Where the player looks in the world, from the headset: the game's yaw and pitch, in
+/// degrees (Minecraft's: yaw 0 facing +z, pitch down positive). None off the world view.
+pub fn head_look() -> Option<(f32, f32)> {
+    *LOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static LOOK: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+pub(crate) fn set_head_look(look: Option<(f32, f32)>) {
+    *LOOK.lock().unwrap_or_else(|e| e.into_inner()) = look;
+}
+
 const PRESS: f32 = 0.6;
 const RELEASE: f32 = 0.4;
 
@@ -87,6 +104,8 @@ pub(crate) struct Controls {
     /// What the headset draws of the controllers this frame, and the cursor on the window.
     pub(crate) scene: crate::hands::Scene,
     pub(crate) cursor_uv: Option<[f32; 2]>,
+    /// The right stick, for snap turning.
+    pub(crate) right_stick: [f32; 2],
     /// The events sent so far, for the log.
     sent: u64,
     left_down: bool,
@@ -157,6 +176,7 @@ impl Controls {
             scene: crate::hands::Scene::default(),
             cursor_uv: None,
             sent: 0,
+            right_stick: [0.0; 2],
             left_down: false,
             right_down: false,
             triggers: [false; 2],
@@ -202,6 +222,7 @@ impl Controls {
                 })
                 .unwrap_or([0.0, 0.0])
         });
+        self.right_stick = stick[1];
         let clicks = [
             bool_of(&self.stick_click, left)?,
             bool_of(&self.stick_click, right)?,
@@ -280,8 +301,9 @@ impl Controls {
             x: stick[0][0],
             // Android's y axes grow downwards.
             y: -stick[0][1],
-            z: stick[1][0],
-            rz: -stick[1][1],
+            // In the world the right stick snap-turns the headset's view instead.
+            z: if world { 0.0 } else { stick[1][0] },
+            rz: if world { 0.0 } else { -stick[1][1] },
             ltrigger: trigger_value(0),
             rtrigger: trigger_value(1),
             ..Axes::default()

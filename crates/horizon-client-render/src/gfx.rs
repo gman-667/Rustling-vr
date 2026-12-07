@@ -1251,6 +1251,8 @@ pub struct Renderer {
     spare_surface: std::sync::Mutex<Option<wgpu::Surface<'static>>>,
     /// The offscreen colour target, sized like `config`.
     offscreen: Option<wgpu::Texture>,
+    /// Starling VR: the eye this frame is being drawn for (`render`), else None.
+    xr_eye: Option<View>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5369,6 +5371,7 @@ impl Renderer {
             surface: surface.map(Arc::new),
             spare_surface: std::sync::Mutex::new(None),
             offscreen,
+            xr_eye: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8171,7 +8174,18 @@ impl Renderer {
         self.asked_world_views(taa_frustum(views.cull().view_proj(bob), size))
     }
     fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, far: f32) -> View {
+        // Starling VR: the eye being drawn, from the headset.
+        if let Some(eye) = self.xr_eye {
+            return eye;
+        }
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        // A headset's eyes see wider than the screen's field of view: what is culled before
+        // the frame (entities, block entities) is culled for them.
+        let fov_degrees = if crate::xr_bridge::active() {
+            fov_degrees.max(120.0)
+        } else {
+            fov_degrees
+        };
         View::screen(yaw, pitch, fov_degrees, aspect, far)
     }
     fn update_lightmap(
@@ -8320,9 +8334,26 @@ impl Renderer {
         // the device was armed for ray queries at the start).
         self.rt_sync(frame.camera);
         let scaled = self.screenshot_size();
-        let rendered = match scaled {
-            Some(size) => self.draw_scaled_frame(frame, size),
-            None => self.draw_frame(frame, None, self.output),
+        // Starling VR: in the world, the frame is drawn once per eye, each from the headset.
+        let eyes = (scaled.is_none() && !frame.title)
+            .then(crate::xr_bridge::stereo)
+            .flatten();
+        let rendered = match (scaled, eyes) {
+            (Some(size), _) => self.draw_scaled_frame(frame, size),
+            (None, Some(eyes)) => {
+                let mut rendered = Ok(false);
+                for (index, eye) in eyes.iter().enumerate() {
+                    crate::xr_bridge::set_eye(index);
+                    self.xr_eye = Some(View::headset(eye, frame.depth_far));
+                    rendered = self.draw_frame(frame, None, self.output);
+                    if rendered.is_err() {
+                        break;
+                    }
+                }
+                self.xr_eye = None;
+                rendered
+            }
+            (None, None) => self.draw_frame(frame, None, self.output),
         };
         self.finish_prepared_frame();
         // A frame that was not drawn still submits the section copies and

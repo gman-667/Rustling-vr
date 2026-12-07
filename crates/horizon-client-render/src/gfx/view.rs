@@ -34,6 +34,36 @@ impl View {
         }
     }
 
+    /// Starling VR: a headset's eye, `offset` from the camera and turned its own way, its lens
+    /// asymmetric (reversed-Z, as the screen's).
+    pub fn headset(eye: &crate::xr_bridge::Eye, far: f32) -> Self {
+        let [x, y, z, w] = eye.rotation;
+        let rotation = glam::Quat::from_xyzw(x, y, z, w).normalize();
+        let world_to_eye =
+            Mat4::from_rotation_translation(rotation, Vec3::from(eye.offset)).inverse();
+        let [l, r, u, d] = eye.tangents;
+        let near = super::NEAR_PLANE;
+        let xs = 2.0 / (r - l);
+        let xo = (r + l) / (r - l);
+        let ys = 2.0 / (u - d);
+        let yo = (u + d) / (u - d);
+        // Depth 1 at the near plane, 0 at the far one.
+        let a = near / (far - near);
+        let b = near * far / (far - near);
+        let projection = Mat4::from_cols(
+            glam::Vec4::new(xs, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, ys, 0.0, 0.0),
+            glam::Vec4::new(xo, yo, a, -1.0),
+            glam::Vec4::new(0.0, 0.0, b, 0.0),
+        );
+        Self {
+            view: world_to_eye,
+            projection,
+            aspect: (r - l) / (u - d),
+            tan_half_fov: (u - d) * 0.5,
+        }
+    }
+
     /// Clip space from the camera-relative world, with `pose` (view bobbing,
     /// nausea spin) between the lens and the rotation.
     pub fn view_proj(&self, pose: Mat4) -> Mat4 {
