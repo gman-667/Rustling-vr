@@ -2023,8 +2023,8 @@ pub enum Page {
     PackOptions,
     /// Horizon's graphics settings (`graphics_ui`).
     Graphics,
-    /// Vivecraft's VR Settings (`vivecraft_ui`), in Starling VR.
-    Vivecraft,
+    /// A native mod's options page (`mod_page`): Vivecraft's VR Settings.
+    ModPage,
     GraphicsAdvanced,
     GraphicsHdr,
     /// HDR calibration, full screen (`calibration`).
@@ -2528,7 +2528,7 @@ pub struct OptionsUi {
     /// Pack Options, on the settings shell, and the packs' Polytone config entries by pack id
     /// (the game fills them beside `pack_infos`).
     pack_options: shell::Shell<crate::pack_options_ui::PackOptionsScreen>,
-    vivecraft: crate::vivecraft_ui::VivecraftScreen,
+    mod_page: crate::mod_page::ModPageHost,
     pub pack_configs: std::collections::BTreeMap<String, horizon_polytone::pack::Configs>,
     pub split_profiles: crate::split_profiles::SplitProfiles,
     /// HDR calibration while its page is open.
@@ -2715,7 +2715,7 @@ impl Default for OptionsUi {
             radial_pick: Default::default(),
             shader: Default::default(),
             pack_options: Default::default(),
-            vivecraft: Default::default(),
+            mod_page: Default::default(),
             pack_configs: Default::default(),
             split_profiles: Default::default(),
             calibration: None,
@@ -4072,7 +4072,7 @@ impl OptionsUi {
             | Page::CustomPick(..)
             | Page::CustomDraw(_) => "Custom Buttons",
             Page::PackOptions => "horizon.pack.options.title",
-            Page::Vivecraft => "vivecraft.options.screen.main",
+            Page::ModPage => crate::mod_page::title(),
             Page::Graphics | Page::GraphicsAdvanced | Page::GraphicsHdr | Page::HdrCalibration => {
                 "options.videoTitle"
             }

@@ -24,7 +24,7 @@ impl OptionsUi {
             page if Self::controller_page(page).is_some() => Some(&self.controller),
             page if Self::shader_page(page).is_some() => Some(&self.shader),
             Page::PackOptions => Some(&self.pack_options),
-            Page::Vivecraft => Some(&self.vivecraft),
+            Page::ModPage => Some(&self.mod_page),
             _ => None,
         }
     }
@@ -38,7 +38,7 @@ impl OptionsUi {
             page if Self::controller_page(page).is_some() => Some(&mut self.controller),
             page if Self::shader_page(page).is_some() => Some(&mut self.shader),
             Page::PackOptions => Some(&mut self.pack_options),
-            Page::Vivecraft => Some(&mut self.vivecraft),
+            Page::ModPage => Some(&mut self.mod_page),
             _ => None,
         }
     }
@@ -75,7 +75,7 @@ impl OptionsUi {
             &mut self.radial_pick,
             &mut self.shader,
             &mut self.pack_options,
-            &mut self.vivecraft,
+            &mut self.mod_page,
         ];
         for shell in shells {
             shell.clicks_step(false);

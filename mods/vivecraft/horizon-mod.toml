@@ -1,0 +1,92 @@
+id = "vivecraft"
+name = "Vivecraft"
+version = "0.1.0"
+description = "Vivecraft 1.18 (github.com/jrbudda/Vivecraft_118), ported line by line to Rust for Starling VR on Meta Quest: VR Settings, the radial menu, the keyboard, roomscale teleport, jumping, sneaking, swimming, swinging, eating, the backpack and the bow. Needs the Starling VR APK."
+authors = ["Pete Tabram, Mark Browning and the Vivecraft contributors (Vivecraft)", "Starling port"]
+api = "0.2"
+side = "client"
+capabilities = []
+
+# A native mod: Rust in src/ (Vivecraft's own code, LGPL-3.0-or-later; see COPYING.md), compiled
+# into the game by Starling's native build (docs/starling-native-mods.md).
+[native]
+game = "26.3"
+# Starling's commit this was written against (quest-xr); Starling's build pins its own.
+horizon = "34d79a2cf3e41efb6d9a79aad644e51dcead6d61"
+# packaging/android/native_build.sh's MIXINS_REV.
+mixins = "5a64af938ec86b00d53d16a408aabc0038fb3e57"
+
+# Vivecraft's code on the game's side, as modules of the game module (`horizon_client::game`):
+# they reach the player, the level and the HUD as Vivecraft's mixins reach Minecraft's.
+[[native.module]]
+id = "xr"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_xr"
+source = "src/game/xr.rs"
+
+[[native.module]]
+id = "settings_page"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_settings_page"
+source = "src/game/settings_page.rs"
+
+[[native.module]]
+id = "radial"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_radial"
+source = "src/game/radial.rs"
+
+[[native.module]]
+id = "trackers"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_trackers"
+source = "src/game/trackers.rs"
+
+[[native.module]]
+id = "body"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_body"
+source = "src/game/body.rs"
+
+[[native.module]]
+id = "teleport"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_teleport"
+source = "src/game/teleport.rs"
+
+[[native.module]]
+id = "hands"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_hands"
+source = "src/game/hands.rs"
+
+# Where the game calls in. The game starts: Vivecraft registers (MCVR, VR Settings, optionsvr.txt).
+[[native.mixin]]
+id = "register"
+target = "horizon_client::game::player_hooks::register"
+kind = "HEAD"
+helper = "src/mixins/register.rs"
+
+# The HUD's last layer: the radial menu, which the renderer puts on its own quad.
+[[native.mixin]]
+id = "hud"
+target = "horizon_client::game::Game<'_>::hud"
+kind = "AFTER_CALL"
+selector = "self.draw_imports"
+require = 1
+helper = "src/mixins/hud.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "batch", ty = "&mut HudBatch", value = "$local_mut:batch:0" },
+    { name = "size", ty = "[u32; 2]", value = "size" },
+]
+
+# The local player's tick, after its body synced and before it moves: VRPlayer's trackers.
+[[native.mixin]]
+id = "tick"
+target = "horizon_client::game::remote::Game<'_>::tick_local_player"
+kind = "AFTER_CALL"
+selector = "self.sync_player_body"
+require = 1
+helper = "src/mixins/tick.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]

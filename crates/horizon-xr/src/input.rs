@@ -347,21 +347,24 @@ impl Controls {
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
         let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
-        // The buttons as Vivecraft's bindings read them, for its handlers on the game's side.
-        vivecraft::provider::mcvr::publish_buttons(vivecraft::provider::mcvr::Buttons {
-            trigger: [self.triggers[1], self.triggers[0]],
-            grip: [self.squeezes[1], self.squeezes[0]],
-            primary: [a, x],
-            secondary: [b, y],
-            stick_click: [clicks[1], clicks[0]],
-            stick: [stick[1], stick[0]],
-            ingame: world,
+        // The buttons, for a VR mod (`ext`; Vivecraft's bindings read them).
+        crate::ext::with(|e| {
+            e.buttons(&crate::ext::Buttons {
+                trigger: [self.triggers[1], self.triggers[0]],
+                grip: [self.squeezes[1], self.squeezes[0]],
+                primary: [a, x],
+                secondary: [b, y],
+                stick_click: [clicks[1], clicks[0]],
+                stick: [stick[1], stick[0]],
+                menu,
+                ingame: world,
+            })
         });
-        // Vivecraft's radial menu or keyboard is up: their action set (`keyboard`) takes the
-        // triggers and grips, so the game's attack, use and hotbar keys don't see them.
-        let overlay = vivecraft::provider::mcvr::radial_quad().is_some();
-        let vivecraft_gui = !world && gui.is_some();
-        if vivecraft_gui && let Some(gui) = gui.as_mut() {
+        // A VR mod's overlay is up (Vivecraft's radial menu or keyboard): it takes the triggers
+        // and grips, so the game's attack, use and hotbar keys don't see them.
+        let overlay = crate::ext::with(|e| e.overlay_up()).unwrap_or(false);
+        let screen_gui = !world && gui.is_some();
+        if screen_gui && let Some(gui) = gui.as_mut() {
             self.pointing = 1;
             if let Some(at) = gui(&hands) {
                 let moved = self
@@ -395,7 +398,7 @@ impl Controls {
             }
         }
         // Its trigger and grip click on the window; let go anywhere.
-        let (left_click, right_click, middle_click) = if vivecraft_gui {
+        let (left_click, right_click, middle_click) = if screen_gui {
             (self.triggers[1], a, self.squeezes[1])
         } else {
             (!world && self.triggers[self.pointing], !world && self.squeezes[self.pointing], false)
@@ -414,7 +417,7 @@ impl Controls {
         }
         // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`): a line as it
         // tips, then one every 150 ms while it stays tipped.
-        let notch = if !vivecraft_gui {
+        let notch = if !screen_gui {
             0
         } else if stick[1][1] > 0.6 {
             1
@@ -435,7 +438,7 @@ impl Controls {
         // The pad: what the pointer took is not the pad's too.
         let pointer_hand = (!world).then_some(self.pointing);
         // Vivecraft's GUI took A, the right grip and the right stick too.
-        let (a, stick_right) = if vivecraft_gui { (false, [0.0, 0.0]) } else { (a, stick[1]) };
+        let (a, stick_right) = if screen_gui { (false, [0.0, 0.0]) } else { (a, stick[1]) };
         let trigger_value = |hand: usize| {
             if pointer_hand == Some(hand) {
                 0.0

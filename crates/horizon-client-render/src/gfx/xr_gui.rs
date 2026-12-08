@@ -1,7 +1,7 @@
 //! Starling VR: Vivecraft's `guiFramebuffer`. In the world, the GUI (the HUD and any screen) is
 //! drawn as on the flat window into a picture of its own, and that picture on a quad in the
 //! room in each eye (`GameRenderer.renderGuiLayer`), where Vivecraft's `GuiHandler` puts it
-//! (crates/vivecraft, through horizon-xr).
+//! (a VR mod, through horizon-xr's `ext`).
 
 use glam::{Mat4, Quat, Vec3};
 

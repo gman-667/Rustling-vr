@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 mod body;
+pub mod ext;
 mod hands;
 mod input;
 mod math;
@@ -173,12 +174,8 @@ struct Run {
     anchor: Option<xr::Vector3f>,
     /// The body's motions: real jumps and crouches (Vivecraft's JumpTracker and SneakTracker).
     body: body::Body,
-    /// Vivecraft's settings and its GUI in the room (`GuiHandler`): the HUD on the wrist, a
-    /// screen on a quad in front of the face.
-    vr_settings: vivecraft::settings::VRSettings,
-    gui: vivecraft::gameplay::screenhandlers::GuiHandler,
-    /// A screen was open over the world last frame.
-    screen_open: bool,
+    /// The screen's quad where it opened, when no VR mod places the GUI (`ext`).
+    default_gui: Option<ext::Quad>,
     /// Frames shown with the window and without, for the log.
     shown: u64,
     empty: u64,
@@ -266,9 +263,7 @@ impl Bridge {
             turn_latched: false,
             anchor: None,
             body: body::Body::default(),
-            vr_settings: vivecraft::settings::VRSettings::default(),
-            gui: Default::default(),
-            screen_open: false,
+            default_gui: None,
             shown: 0,
             empty: 0,
             reported: std::time::Instant::now(),
@@ -335,8 +330,7 @@ impl XrFrames for Bridge {
             input::set_head_look(None);
             run.anchor = None;
             run.body = body::Body::default();
-            run.gui = Default::default();
-            run.screen_open = false;
+            run.default_gui = None;
             return None;
         }
         let blend = self.opened.blend;
@@ -419,44 +413,61 @@ impl XrFrames for Bridge {
     }
 }
 
-/// A pose in Vivecraft's room (OpenXR's LOCAL space has the same axes).
-fn device_pose(pose: xr::Posef) -> vivecraft::utils::math::DevicePose {
+/// A pose in the room, for a VR mod.
+fn ext_pose(pose: xr::Posef) -> ext::Pose {
     let (p, q) = (pose.position, pose.orientation);
-    vivecraft::utils::math::DevicePose {
-        position: vivecraft::Vec3::new(p.x, p.y, p.z),
-        rotation: vivecraft::Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize(),
-    }
+    ext::Pose { position: [p.x, p.y, p.z], rotation: [q.x, q.y, q.z, q.w] }
 }
 
-/// What Vivecraft's GUI reads of the headset: the head and the controllers (Vivecraft's
-/// controller 0 is the main hand, the right one unless `reverseHands`).
-fn gui_context(
-    head: xr::Posef,
-    hands: &[Option<xr::Posef>; 2],
-    reverse_hands: bool,
-) -> vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
-    let (main, off) = if reverse_hands { (0, 1) } else { (1, 0) };
-    vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
-        hmd: device_pose(head),
-        controllers: [hands[main].map(device_pose), hands[off].map(device_pose)],
-        play_area: None,
-        in_menu_room: false,
-        has_level: true,
-        hit_block: None,
-        slim: false,
-        sneaking: false,
-        keyboard_showing: false,
+/// The controllers for a VR mod: the right one first.
+fn ext_controllers(hands: &[Option<xr::Posef>; 2]) -> [Option<ext::Pose>; 2] {
+    [hands[1].map(ext_pose), hands[0].map(ext_pose)]
+}
+
+fn xr_vec(v: [f32; 3]) -> xr::Vector3f {
+    xr::Vector3f { x: v[0], y: v[1], z: v[2] }
+}
+
+fn xr_quat(q: [f32; 4]) -> xr::Quaternionf {
+    xr::Quaternionf { x: q[0], y: q[1], z: q[2], w: q[3] }
+}
+
+/// Where `aim`'s ray (its -z) meets `quad`, in the GUI's `pixels`.
+fn ray_on_quad(aim: xr::Posef, quad: &ext::Quad, pixels: [u32; 2]) -> Option<[f64; 2]> {
+    let dir = math::rotate(aim.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
+    let rotation = xr_quat(quad.rotation);
+    let normal = math::rotate(rotation, xr::Vector3f { x: 0.0, y: 0.0, z: 1.0 });
+    let denom = dir.x * normal.x + dir.y * normal.y + dir.z * normal.z;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let (c, o) = (quad.position, aim.position);
+    let t = ((c[0] - o.x) * normal.x + (c[1] - o.y) * normal.y + (c[2] - o.z) * normal.z) / denom;
+    if t <= 0.0 {
+        return None;
+    }
+    let hit = xr::Vector3f { x: o.x + dir.x * t - c[0], y: o.y + dir.y * t - c[1], z: o.z + dir.z * t - c[2] };
+    let local = math::rotate(math::conjugate(rotation), hit);
+    let u = local.x / quad.size[0] + 0.5;
+    let v = 0.5 - local.y / quad.size[1];
+    ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+        .then(|| [f64::from(u) * f64::from(pixels[0]), f64::from(v) * f64::from(pixels[1])])
+}
+
+/// A quad `distance` ahead of the head, turned to face it about y only, `drop` metres lower.
+fn quad_ahead(head: xr::Posef, distance: f32, drop: f32, width: f32, aspect: f32) -> ext::Quad {
+    let f = math::rotate(head.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
+    let yaw = (-f.x).atan2(-f.z);
+    let p = head.position;
+    ext::Quad {
+        position: [p.x - yaw.sin() * distance, p.y - drop, p.z - yaw.cos() * distance],
+        rotation: [0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()],
+        size: [width, width * aspect],
+        alpha: 1.0,
     }
 }
 
 impl Run {
-    fn gui_context(
-        &self,
-        head: xr::Posef,
-    ) -> vivecraft::gameplay::screenhandlers::gui_handler::GuiContext {
-        gui_context(head, &self.controls.scene.hands, self.vr_settings.reverse_hands)
-    }
-
     /// Begins a stereo frame: waits for the headset, turns the view, reads the controllers and
     /// locates the eyes, in the game's world axes.
     fn begin_stereo(
@@ -473,8 +484,8 @@ impl Run {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
-        // Vivecraft's GUI: a screen opening over the world goes on a quad in front of the face
-        // (`GuiHandler.onScreenChanged`), and the right hand's ray on it is the mouse.
+        // A screen over the world goes on a quad in the room, and the right hand's ray on it is
+        // the mouse: where a VR mod says (`ext`), else where it opened.
         let screen_open = !input::world_view();
         let pixels = self
             .stereo
@@ -486,34 +497,40 @@ impl Run {
                 xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
             )
         });
-        // ClientDataHolder.vrSettings: the menus change them, so read them each frame.
-        self.vr_settings = vivecraft::settings::shared().clone();
-        if vivecraft::provider::mcvr::take_reset_position() {
-            // MCVR.resetPosition: not ported yet (the play area's origin is the runtime's).
-            log::info!("Vivecraft: Reset Origin asked for; not ported yet");
+        let modded = ext::has_extension();
+        let mut frame = ext::Frame {
+            hmd: head_now.map(|h| ext_pose(h.pose)).unwrap_or_default(),
+            controllers: ext_controllers(&self.controls.scene.hands),
+            standing: self.standing,
+            anchor: self.anchor.map(|a| [a.x, a.y, a.z]),
+            yaw: self.turn,
+            frame: self.published,
+            screen_open,
+            pixels,
+            aspect,
+            sneaking: body::body_motion().sneak,
+            ..ext::Frame::default()
+        };
+        if head_now.is_some() {
+            ext::with(|e| e.begin(&frame));
         }
-        if let Some(head) = head_now {
-            let ctx = self.gui_context(head.pose);
-            if screen_open != self.screen_open {
-                let (previous, new) = if screen_open {
-                    (None, Some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other))
-                } else {
-                    (Some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other), None)
-                };
-                let mut shared = vivecraft::settings::shared();
-                self.gui.on_screen_changed(&mut shared, &ctx, previous, new, true);
-                self.vr_settings = shared.clone();
-                self.screen_open = screen_open;
-            }
+        if !screen_open {
+            self.default_gui = None;
+        } else if self.default_gui.is_none()
+            && let Some(head) = head_now
+        {
+            self.default_gui = Some(quad_ahead(head.pose, DISTANCE, 0.0, WIDTH, aspect));
         }
-        let gui = &mut self.gui;
-        let settings = &self.vr_settings;
-        let reverse = settings.reverse_hands;
+        let default_gui = self.default_gui;
         let mut gui_mouse = |hands: &[Option<xr::Posef>; 2]| {
-            let head = head_now?;
-            let mut ctx = gui_context(head.pose, hands, reverse);
-            ctx.sneaking = false;
-            gui.process_gui(settings, &ctx, true, pixels, aspect)
+            head_now?;
+            if modded {
+                let mut f = frame;
+                f.controllers = ext_controllers(hands);
+                ext::with(|e| e.gui_cursor(&f)).flatten()
+            } else {
+                ray_on_quad(hands[1]?, default_gui.as_ref()?, pixels)
+            }
         };
         if let Err(err) = self.controls.update(
             &self.session,
@@ -565,22 +582,11 @@ impl Run {
             Some([tip.x, tip.y, tip.z])
         });
         self.body.update(h.y, tips);
-        // MCVR's poses, in the room, for Vivecraft's trackers on the game's side.
-        {
-            let (scene, r, l) = (&self.controls.scene.hands, 1, 0);
-            self.published += 1;
-            vivecraft::provider::mcvr::publish(vivecraft::provider::mcvr::RoomPoses {
-                hmd: Some(device_pose(head.pose)),
-                eyes: [Some(device_pose(views[0].pose)), Some(device_pose(views[1].pose))],
-                controllers: [scene[r].map(device_pose), scene[l].map(device_pose)],
-                // Guess: the aim poses stand in for the grips until grip spaces are bound.
-                hands: [scene[r].map(device_pose), scene[l].map(device_pose)],
-                frame: self.published,
-                standing: self.standing,
-                anchor: self.anchor.map(|a| vivecraft::Vec3::new(a.x, a.y, a.z)),
-                yaw: self.turn,
-            });
-        }
+        self.published += 1;
+        frame.hmd = ext_pose(head.pose);
+        frame.eyes = [ext_pose(views[0].pose), ext_pose(views[1].pose)];
+        frame.controllers = ext_controllers(&self.controls.scene.hands);
+        frame.frame = self.published;
         let mut anchor = self.anchor.unwrap_or(h);
         input::update_room(|[mx, mz]| {
             if mx != 0.0 || mz != 0.0 {
@@ -608,28 +614,33 @@ impl Run {
             },
         )
         .x;
-        // The GUI's quad (`GuiHandler.applyGUIModelView`): the screen where it opened, else
-        // the HUD on the left wrist (`HUDLock.WRIST`, Vivecraft's default).
-        let mut ctx = self.gui_context(head.pose);
-        ctx.sneaking = body::body_motion().sneak;
-        let quad = self.gui.apply_gui_model_view(
-            &mut self.vr_settings,
-            &ctx,
-            screen_open.then_some(vivecraft::gameplay::screenhandlers::gui_handler::ScreenKind::Other),
-        );
-        let cursor = (screen_open && self.gui.controller_mouse_valid)
+        // The GUI's quad: the VR mod's (Vivecraft's `GuiHandler.applyGUIModelView`), else the
+        // screen where it opened and the HUD a little below the eyes, ahead.
+        let layout = ext::with(|e| e.layout(&frame)).flatten().unwrap_or_else(|| ext::Layout {
+            gui: if screen_open {
+                self.default_gui
+            } else {
+                Some(quad_ahead(head.pose, 1.2, 0.25, 1.0, aspect))
+            },
+            cursor_valid: screen_open,
+            overlay: None,
+        });
+        let cursor = (screen_open && layout.cursor_valid)
             .then_some(self.controls.cursor())
             .flatten()
             .map(|[x, y]| [(x / f64::from(pixels[0])) as f32, (y / f64::from(pixels[1])) as f32]);
-        // RadialHandler's quad, while the menu shows (the game sets it): GuiHandler.guiScale wide.
-        let radial_quad = vivecraft::provider::mcvr::radial_quad().map(|(position, rotation)| {
-            vivecraft::gameplay::screenhandlers::gui_handler::GuiQuad {
-                position,
-                rotation,
-                scale: self.gui.gui_scale,
-                alpha: 1.0,
+        let panel = |view: &xr::View, quad: &ext::Quad, cursor: Option<[f32; 2]>| {
+            let centre = math::inverse_transform(view.pose, xr_vec(quad.position));
+            let rotation =
+                math::multiply(math::conjugate(view.pose.orientation), xr_quat(quad.rotation));
+            xr_bridge::GuiPanel {
+                rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
+                centre: [centre.x, centre.y, centre.z],
+                size: quad.size,
+                alpha: quad.alpha,
+                cursor,
             }
-        });
+        };
         let hand_poses = self.controls.scene.hands.map(|pose| {
             let pose = pose?;
             let r = math::multiply(world, pose.orientation);
@@ -662,42 +673,8 @@ impl Run {
                     view.fov.angle_down.tan(),
                 ],
                 side: if i == 0 { -half } else { half },
-                radial: radial_quad.map(|quad| {
-                    let p = quad.position;
-                    let centre =
-                        math::inverse_transform(view.pose, xr::Vector3f { x: p.x, y: p.y, z: p.z });
-                    let r = quad.rotation;
-                    let rotation = math::multiply(
-                        math::conjugate(view.pose.orientation),
-                        xr::Quaternionf { x: r.x, y: r.y, z: r.z, w: r.w },
-                    );
-                    let size = quad.size(aspect);
-                    xr_bridge::GuiPanel {
-                        rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
-                        centre: [centre.x, centre.y, centre.z],
-                        size: [size.x, size.y],
-                        alpha: 1.0,
-                        cursor: None,
-                    }
-                }),
-                gui: quad.map(|quad| {
-                    let p = quad.position;
-                    let centre =
-                        math::inverse_transform(view.pose, xr::Vector3f { x: p.x, y: p.y, z: p.z });
-                    let r = quad.rotation;
-                    let rotation = math::multiply(
-                        math::conjugate(view.pose.orientation),
-                        xr::Quaternionf { x: r.x, y: r.y, z: r.z, w: r.w },
-                    );
-                    let size = quad.size(aspect);
-                    xr_bridge::GuiPanel {
-                        rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
-                        centre: [centre.x, centre.y, centre.z],
-                        size: [size.x, size.y],
-                        alpha: quad.alpha,
-                        cursor,
-                    }
-                }),
+                radial: layout.overlay.map(|quad| panel(view, &quad, None)),
+                gui: layout.gui.map(|quad| panel(view, &quad, cursor)),
                 hands: hand_poses,
             }
         });

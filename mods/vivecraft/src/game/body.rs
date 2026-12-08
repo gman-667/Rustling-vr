@@ -7,27 +7,26 @@
 //! do reaches the next tick's input and travel. Here they run just before the player moves,
 //! after this tick's keys were read, which leaves the same gap: the sneak this sets is read by
 //! the next tick's keys, and a velocity it sets is the one the coming move starts from.
-#![cfg(all(target_os = "android", feature = "xr"))]
 use super::*;
 
 use std::sync::Mutex;
 use std::time::Instant;
 
-use vivecraft::Quat;
-use vivecraft::Vec3 as RVec3;
-use vivecraft::gameplay::trackers::climb_tracker::ClimbTracker;
-use vivecraft::gameplay::trackers::crawl_tracker::{CrawlTracker, CrawlWorld};
-use vivecraft::gameplay::trackers::jump_tracker::{JumpTracker, JumpWorld};
-use vivecraft::gameplay::trackers::run_tracker::{RunTracker, RunWorld};
-use vivecraft::gameplay::trackers::sneak_tracker::{
+use mod_vivecraft::Quat;
+use mod_vivecraft::Vec3 as RVec3;
+use mod_vivecraft::gameplay::trackers::climb_tracker::ClimbTracker;
+use mod_vivecraft::gameplay::trackers::crawl_tracker::{CrawlTracker, CrawlWorld};
+use mod_vivecraft::gameplay::trackers::jump_tracker::{JumpTracker, JumpWorld};
+use mod_vivecraft::gameplay::trackers::run_tracker::{RunTracker, RunWorld};
+use mod_vivecraft::gameplay::trackers::sneak_tracker::{
     SneakTracker, SneakWorld, get_player_height,
 };
-use vivecraft::gameplay::trackers::swim_tracker::{SwimTracker, SwimWorld};
-use vivecraft::gameplay::trackers::swing_tracker::Vec3History;
-use vivecraft::gameplay::trackers::teleport_tracker::VRData;
-use vivecraft::provider::mcvr;
-use vivecraft::settings::vr_settings::FreeMove;
-use vivecraft::utils::math::DevicePose;
+use mod_vivecraft::gameplay::trackers::swim_tracker::{SwimTracker, SwimWorld};
+use mod_vivecraft::gameplay::trackers::swing_tracker::Vec3History;
+use mod_vivecraft::gameplay::trackers::teleport_tracker::VRData;
+use mod_vivecraft::provider::mcvr;
+use mod_vivecraft::settings::vr_settings::FreeMove;
+use mod_vivecraft::utils::math::DevicePose;
 
 /// `MCVR`'s histories these trackers read, in the room (metres, the floor at 0).
 #[derive(Default)]
@@ -415,7 +414,7 @@ impl Game<'_> {
     pub(in crate::game) fn vivecraft_body_tick(&mut self) {
         let mut guard = BODY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = guard.get_or_insert_with(BodyState::new);
-        let settings = vivecraft::settings::shared().clone();
+        let settings = mod_vivecraft::settings::shared().clone();
         let poses = mcvr::room_poses();
         let now = state.start.elapsed().as_millis() as i64;
 

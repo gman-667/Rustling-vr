@@ -5,20 +5,15 @@
 use std::sync::LazyLock;
 use std::time::Instant;
 
-use vivecraft::gui::framework::gui_vr_options_base::WidgetKind;
-use vivecraft::gui::settings::{Outcome, SettingsGui};
-use vivecraft::settings::lang::Lang;
-
-use crate::{
-    clipboard,
+use horizon_client_render::{
     hud::{HudAtlas, HudBatch},
-    options_ui::Event,
-    settings::Settings,
-    settings_shell::{Capture, Hosted, Output},
+    mod_page::{self, Outcome as PageOutcome},
     text::Text,
     ui,
 };
-
+use mod_vivecraft::gui::framework::gui_vr_options_base::WidgetKind;
+use mod_vivecraft::gui::settings::{Outcome, SettingsGui};
+use mod_vivecraft::settings::lang::Lang;
 /// Vivecraft's text (`assets/vivecraft/lang/en_us.lang`).
 static LANG: LazyLock<Lang> = LazyLock::new(Lang::en_us);
 
@@ -33,7 +28,7 @@ struct Tooltips {
 }
 
 #[derive(Default)]
-pub(crate) struct VivecraftScreen {
+pub struct VivecraftScreen {
     gui: SettingsGui,
     tooltips: Tooltips,
 }
@@ -46,7 +41,7 @@ impl VivecraftScreen {
     /// Opens `GuiMainVRSettings` when nothing is open yet, at `size`; else lays it out again.
     fn ensure(&mut self, size: (f32, f32)) {
         let (w, h) = Self::size(size);
-        let settings = vivecraft::settings::shared();
+        let settings = mod_vivecraft::settings::shared();
         if !self.gui.is_open() {
             self.gui = SettingsGui::open(&settings, &LANG, w, h);
         } else {
@@ -54,25 +49,15 @@ impl VivecraftScreen {
         }
     }
 
-    fn outcome(&mut self, outcome: Outcome) -> Vec<Output> {
+    fn outcome(outcome: Outcome) -> PageOutcome {
         match outcome {
-            Outcome::Nothing => Vec::new(),
-            Outcome::Changed | Outcome::HideKeyboard | Outcome::ReplaceGui => {
-                vec![Output::Event(Event::ButtonClick)]
-            }
+            Outcome::Nothing => PageOutcome::Nothing,
+            Outcome::Changed | Outcome::HideKeyboard | Outcome::ReplaceGui => PageOutcome::Changed,
             Outcome::ResetOrigin => {
-                vivecraft::provider::mcvr::request_reset_position();
-                vec![
-                    Output::Event(Event::ButtonClick),
-                    Output::Event(Event::Changed),
-                    Output::Done,
-                ]
+                mod_vivecraft::provider::mcvr::request_reset_position();
+                PageOutcome::Close
             }
-            Outcome::Close => vec![
-                Output::Event(Event::ButtonClick),
-                Output::Event(Event::Changed),
-                Output::Done,
-            ],
+            Outcome::Close => PageOutcome::Close,
         }
     }
 
@@ -138,7 +123,7 @@ impl VivecraftScreen {
             y as f32,
             rw as f32,
             rh as f32,
-            crate::hud::rgba(0, 0, 0, 0xE0),
+            horizon_client_render::hud::rgba(0, 0, 0, 0xE0),
         );
         // Formatting codes carry over from line to line, as Utils.styleToFormatString keeps them.
         let mut carried = String::new();
@@ -169,36 +154,15 @@ impl VivecraftScreen {
     }
 }
 
-impl Hosted for VivecraftScreen {
-    fn open(&mut self) {}
-    fn opened_focus(&self) -> Option<[f32; 4]> {
-        None
+impl mod_page::Page for VivecraftScreen {
+    fn open(&mut self) {
+        self.gui = SettingsGui::default();
     }
-    fn clear_opened_focus(&mut self) {}
-    fn clicks_step(&mut self, _on: bool) {}
-    fn pressable_at(&mut self, _s: &Settings, _size: (f32, f32), _at: (f32, f32)) -> bool {
-        false
-    }
-    fn slider_at(&mut self, _s: &Settings, _size: (f32, f32), _at: (f32, f32)) -> bool {
-        false
-    }
-    fn discard_draw(&mut self) {}
-    fn draw_background(
-        &mut self,
-        _s: &Settings,
-        batch: &mut HudBatch,
-        atlas: &HudAtlas,
-        in_world: bool,
-        _waiting: Option<Capture>,
-    ) {
-        // Screen.renderBackground.
-        ui::menu_background(batch, atlas, 0.0, 0.0, batch.width, batch.height, in_world);
-    }
-    fn draw_contents(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32)) {
+    fn draw(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32)) {
         let screen = self;
         screen.ensure((batch.width, batch.height));
         {
-            let settings = vivecraft::settings::shared();
+            let settings = mod_vivecraft::settings::shared();
             screen.gui.update(&settings, &LANG);
         }
         let Some(current) = screen.gui.current() else { return };
@@ -257,81 +221,28 @@ impl Hosted for VivecraftScreen {
         }
         screen.draw_tooltip(batch, atlas, cursor);
     }
-    fn click(
-        &mut self,
-        _s: &mut Settings,
-        at: (f32, f32),
-        size: (f32, f32),
-        drag: bool,
-        right: bool,
-        _shift: bool,
-    ) -> Vec<Output> {
-        let screen = self;
-        screen.ensure(size);
-        let outcome = {
-            let mut settings = vivecraft::settings::shared();
-            if drag {
-                screen.gui.mouse_dragged(f64::from(at.0), &mut settings, &LANG)
-            } else {
-                let button = if right { 1 } else { 0 };
-                screen
-                    .gui
-                    .mouse_clicked(f64::from(at.0), f64::from(at.1), button, &mut settings, &LANG)
-            }
+    fn click(&mut self, at: (f32, f32), size: (f32, f32), drag: bool, right: bool) -> PageOutcome {
+        self.ensure(size);
+        let mut settings = mod_vivecraft::settings::shared();
+        let outcome = if drag {
+            self.gui.mouse_dragged(f64::from(at.0), &mut settings, &LANG)
+        } else {
+            let button = if right { 1 } else { 0 };
+            self.gui.mouse_clicked(f64::from(at.0), f64::from(at.1), button, &mut settings, &LANG)
         };
-        if drag {
-            // A drag plays no click.
-            return match outcome {
-                Outcome::Nothing | Outcome::Changed => Vec::new(),
-                other => screen.outcome(other),
-            };
-        }
-        screen.outcome(outcome)
+        drop(settings);
+        Self::outcome(outcome)
     }
-    fn release(&mut self) -> Option<Vec<Output>> {
+    fn release(&mut self) {
         self.gui.mouse_released();
-        None
     }
-    fn reveal(&mut self, _s: &Settings, _size: (f32, f32), _rect: [f32; 4]) -> Option<f32> {
-        None
-    }
-    fn wheel(
-        &mut self,
-        _s: &mut Settings,
-        _size: (f32, f32),
-        _at: (f32, f32),
-        _amount: f32,
-    ) -> Vec<Output> {
-        Vec::new()
-    }
-    fn scroll(&mut self, _s: &Settings, _size: (f32, f32), _amount: f32) {}
-    fn key(
-        &mut self,
-        _s: &mut Settings,
-        key: winit::keyboard::KeyCode,
-        _text: Option<&str>,
-        _shift: bool,
-        _size: (f32, f32),
-    ) -> Vec<Output> {
+    fn key(&mut self, key: winit::keyboard::KeyCode) -> PageOutcome {
         // keyPressed: Escape is Back (onDoneClicked, then saveOptions and the screen before).
         if key == winit::keyboard::KeyCode::Escape {
             let outcome = self.gui.back();
-            return self.outcome(outcome);
+            return Self::outcome(outcome);
         }
-        Vec::new()
-    }
-    fn typing(&self) -> bool {
-        false
-    }
-    fn blur_search(&mut self) {}
-    fn clear_focus(&mut self) {}
-    fn type_text(&mut self, _text: &str) {}
-    fn shortcut(
-        &mut self,
-        _shortcut: clipboard::EditShortcut,
-        _clipboard: &mut dyn clipboard::Clipboard,
-    ) -> bool {
-        false
+        PageOutcome::Nothing
     }
 }
 
@@ -348,10 +259,10 @@ impl horizon_hooks::settings::Store for Store {
         true
     }
     fn load(&self, key: &str, value: &str) {
-        vivecraft::settings::shared().load_entry(key, value);
+        mod_vivecraft::settings::shared().load_entry(key, value);
     }
     fn save(&self, line: &mut dyn FnMut(&str, &str)) {
-        let text = vivecraft::settings::shared().save();
+        let text = mod_vivecraft::settings::shared().save();
         for l in text.lines() {
             if let Some((k, v)) = l.split_once(':') {
                 line(k, v);
@@ -359,7 +270,7 @@ impl horizon_hooks::settings::Store for Store {
         }
     }
     fn is_default(&self) -> bool {
-        vivecraft::settings::shared().save() == vivecraft::settings::VRSettings::default().save()
+        mod_vivecraft::settings::shared().save() == mod_vivecraft::settings::VRSettings::default().save()
     }
 }
 

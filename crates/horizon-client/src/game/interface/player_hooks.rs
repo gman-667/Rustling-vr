@@ -23,11 +23,6 @@ pub(crate) fn register() {
     if let Err(e) = super::cosmetics::register() {
         log::error!("Cosmetics: their hooks came too late: {e}");
     }
-    // Starling VR: Vivecraft's settings in `optionsvr.txt`.
-    #[cfg(feature = "xr")]
-    if let Err(e) = horizon_hooks::settings::register(&horizon_client_render::vivecraft_ui::STORE) {
-        log::error!("Vivecraft: its settings came too late: {e}");
-    }
 }
 
 /// The models of the world a window shows: its own first, then the other players and mannequins.

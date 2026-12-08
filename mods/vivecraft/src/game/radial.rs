@@ -3,16 +3,15 @@
 //! and their triggers press (`RadialHandler.processBindings`), and a press clicks the key
 //! binding its button names. Its picture is drawn at the end of the HUD batch, from
 //! `HudBatch::xr_radial_from`, which the renderer puts on the radial menu's own quad.
-#![cfg(all(target_os = "android", feature = "xr"))]
 use super::*;
 
 use std::sync::Mutex;
-use vivecraft::gameplay::screenhandlers::gui_handler::GuiContext;
-use vivecraft::gameplay::screenhandlers::radial_handler::{
+use mod_vivecraft::gameplay::screenhandlers::gui_handler::GuiContext;
+use mod_vivecraft::gameplay::screenhandlers::radial_handler::{
     ControllerType, RadialEvent, RadialHandler, RadialInput,
 };
-use vivecraft::gui::gui_radial::RadialPress;
-use vivecraft::provider::mcvr;
+use mod_vivecraft::gui::gui_radial::RadialPress;
+use mod_vivecraft::provider::mcvr;
 
 #[derive(Default)]
 struct Radial {
@@ -28,7 +27,7 @@ fn key_name(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    let vivecraft = horizon_client_render::vivecraft_ui::lang(name);
+    let vivecraft = super::fnr_vivecraft_settings_page::lang(name);
     if vivecraft != name {
         return Some(vivecraft);
     }
@@ -43,7 +42,7 @@ impl Game<'_> {
         let radial = guard.get_or_insert_with(Radial::default);
         let buttons = mcvr::buttons();
         let last = std::mem::replace(&mut radial.last, buttons);
-        let settings = vivecraft::settings::shared().clone();
+        let settings = mod_vivecraft::settings::shared().clone();
         let poses = mcvr::room_poses();
         let playing = self.screen == Screen::Playing && self.title.is_none() && self.player.is_some();
         let Some(hmd) = poses.hmd else {
@@ -129,7 +128,7 @@ impl Game<'_> {
                 hover,
             );
         }
-        let scale = vivecraft::settings::shared().menu_crosshair_scale;
+        let scale = mod_vivecraft::settings::shared().menu_crosshair_scale;
         let s = 15.0 * scale;
         for [x, y] in hovered.cursors {
             if x < 0 || y < 0 {

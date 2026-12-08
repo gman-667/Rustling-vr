@@ -10,7 +10,6 @@
 //!
 //! Left for later: drawing the arc (`GameRenderer.renderTeleportArc`); `vivecraft_teleport_arc`
 //! hands its points over for that.
-#![cfg(all(target_os = "android", feature = "xr"))]
 use super::*;
 
 use glam::IVec3;
@@ -18,14 +17,14 @@ use horizon_core::geometry::{Axis, VoxelShape, traverse_blocks};
 use horizon_world::collision_context::EntityContextKind;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use vivecraft::gameplay::trackers::teleport_tracker::{
+use mod_vivecraft::gameplay::trackers::teleport_tracker::{
     self as tracker, Aabb as VrAabb, BlockHit as VrBlockHit, Direction as VrDirection,
     TeleportTracker, TeleportWorld, VRData,
 };
-use vivecraft::provider::mcvr;
-use vivecraft::settings::VRSettings;
-use vivecraft::utils::math::{DevicePose, rotation_y};
-use vivecraft::{Quat, Vec3 as VrVec3};
+use mod_vivecraft::provider::mcvr;
+use mod_vivecraft::settings::VRSettings;
+use mod_vivecraft::utils::math::{DevicePose, rotation_y};
+use mod_vivecraft::{Quat, Vec3 as VrVec3};
 
 /// What Vivecraft keeps across ticks for teleporting.
 struct Teleport {
@@ -317,7 +316,7 @@ impl Game<'_> {
     /// (`VRPlayer.doTrackers`), then `updateTeleportDestinations`, which Vivecraft runs each
     /// frame (`GameRenderer`) while no screen is open.
     pub(in crate::game) fn vivecraft_teleport_tick(&mut self) {
-        let settings = vivecraft::settings::shared().clone();
+        let settings = mod_vivecraft::settings::shared().clone();
         let poses = mcvr::room_poses();
         let buttons = mcvr::buttons();
         let mut guard = TELEPORT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

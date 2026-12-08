@@ -4973,9 +4973,6 @@ impl Game<'_> {
         self.draw_phone_offers(&mut batch);
         // Over the keyboard's lift: the note stays at the top.
         self.draw_imports(&mut batch);
-        // Starling VR: Vivecraft's radial menu, last: the renderer puts it on its own quad.
-        #[cfg(all(target_os = "android", feature = "xr"))]
-        self.draw_vivecraft_radial(&mut batch, size);
         batch
     }
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {

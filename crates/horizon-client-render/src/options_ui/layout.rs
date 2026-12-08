@@ -141,16 +141,15 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
-                if crate::xr_bridge::active() {
-                    // Vivecraft's OptionsScreen: VR Settings... in FOV's place.
+                if let Some(label) = crate::mod_page::button() {
+                    // A native mod's page (Vivecraft's OptionsScreen: VR Settings... in FOV's
+                    // place).
                     out.push(button(
                         cx - 154.0,
                         29.0,
                         150.0,
-                        Text::literal(
-                            crate::vivecraft_ui::lang("vivecraft.options.screen.main.button"),
-                        ),
-                        Act::Push(Page::Vivecraft),
+                        Text::literal(label),
+                        Act::Push(Page::ModPage),
                     ));
                 } else {
                     out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));

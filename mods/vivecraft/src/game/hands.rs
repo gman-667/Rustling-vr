@@ -3,14 +3,13 @@
 //! tick, as `VRPlayer.tick` runs its `LIVING_UPDATE` trackers (and `preRender` the
 //! `SPECIAL_ITEMS` one, the bow: here once a tick, after them).
 //!
-//! The trackers live in `vivecraft::gameplay::trackers`; each reaches the game through its own
+//! The trackers live in `mod_vivecraft::gameplay::trackers`; each reaches the game through its own
 //! trait, which `VrGame` (a `&mut Game`) implements below. Their state is kept in `HANDS`.
 //!
 //! The game acts through its crosshair (`pick`, `mob_hit`): an action a tracker aims at a block
 //! or a mob of its own runs the game's own remote attack and use with the tick's hit result
 //! (`tick_hit`, `tick_mob`) set to that target, so prediction, mod hooks and packets stay the
 //! game's. Haptics: there is no output for them yet (TODO), every pulse is dropped.
-#![cfg(all(target_os = "android", feature = "xr"))]
 use super::*;
 
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -19,24 +18,24 @@ use std::time::Instant;
 
 use glam::IVec3;
 use horizon_core::use_animation::UseAnimation;
-use vivecraft::gameplay::trackers::backpack_tracker::{BackpackGame, BackpackTracker};
-use vivecraft::gameplay::trackers::bow_tracker::{BowGame, BowItem, BowTracker};
-use vivecraft::gameplay::trackers::camera_tracker::CameraTracker;
-use vivecraft::gameplay::trackers::eating_tracker::{EatingGame, EatingTracker, UseAnim};
-use vivecraft::gameplay::trackers::interact_tracker::{
+use mod_vivecraft::gameplay::trackers::backpack_tracker::{BackpackGame, BackpackTracker};
+use mod_vivecraft::gameplay::trackers::bow_tracker::{BowGame, BowItem, BowTracker};
+use mod_vivecraft::gameplay::trackers::camera_tracker::CameraTracker;
+use mod_vivecraft::gameplay::trackers::eating_tracker::{EatingGame, EatingTracker, UseAnim};
+use mod_vivecraft::gameplay::trackers::interact_tracker::{
     BlockHitResult, Direction as VrDirection, EntityHitResult, InteractGame, InteractTracker,
     InteractionHand, Triggerer, VRData, VRFirstPersonArmSwing,
 };
-use vivecraft::gameplay::trackers::swing_tracker::{
+use mod_vivecraft::gameplay::trackers::swing_tracker::{
     ClimbState, ItemKind, SwingBlock, SwingEntity, SwingGame, SwingTracker, Vec3History,
 };
-use vivecraft::provider::mcvr;
-use vivecraft::settings::VRSettings;
-use vivecraft::settings::vr_settings::HUDLock;
-use vivecraft::utils::math::DevicePose;
+use mod_vivecraft::provider::mcvr;
+use mod_vivecraft::settings::VRSettings;
+use mod_vivecraft::settings::vr_settings::HUDLock;
+use mod_vivecraft::utils::math::DevicePose;
 
-type V3 = vivecraft::Vec3;
-type Q = vivecraft::Quat;
+type V3 = mod_vivecraft::Vec3;
+type Q = mod_vivecraft::Quat;
 
 /// The hand trackers and what Vivecraft keeps beside them (`MCVR.controllerHistory`, the
 /// interact binding's enabled state per controller).
@@ -263,7 +262,7 @@ impl Game<'_> {
     pub(in crate::game) fn vivecraft_hands_tick(&mut self) {
         let mut guard = HANDS.lock().unwrap_or_else(PoisonError::into_inner);
         let hands = guard.get_or_insert_with(Hands::default);
-        let mut settings = vivecraft::settings::shared().clone();
+        let mut settings = mod_vivecraft::settings::shared().clone();
         // Guess: Starling has no mixed-reality capture, so no third-person camera model to
         // grab (the interact tracker's `inCamera`).
         settings.mixed_reality_render_camera_model = false;
