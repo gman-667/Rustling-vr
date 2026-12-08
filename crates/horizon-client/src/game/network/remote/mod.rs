@@ -7322,6 +7322,9 @@ impl Game<'_> {
         );
         let was_flying = player.flying;
         self.sync_player_body();
+        // Starling VR: Vivecraft's trackers, before the player moves.
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        self.vivecraft_trackers_tick();
         // LivingEntity.tickDeath: the local player counts its deathTime once
         // per client tick while dead (the camera's death roll and zoom).
         if self.screen == Screen::Dead {

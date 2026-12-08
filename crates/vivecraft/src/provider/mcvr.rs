@@ -33,6 +33,13 @@ pub struct RoomPoses {
     /// Whether the room space is a real standing space (STAGE) with the floor at 0; false on
     /// a runtime without one, where y 0 is where the head started.
     pub standing: bool,
+    /// Where the room meets the game (Starling's own frame, not Vivecraft's): the room spot
+    /// under the player's feet (`anchor`, room metres; y unused), and the game yaw (degrees,
+    /// Minecraft's: 0 faces +z, 90 faces -x) the room's -z faces. A room point `p` is in the
+    /// world at `feet + rotY(yaw)(p - anchor)` horizontally, with `p.y` above the feet in a
+    /// standing room. One frame old.
+    pub anchor: Option<glam::Vec3>,
+    pub yaw: f32,
 }
 
 static POSES: Mutex<RoomPoses> = Mutex::new(RoomPoses {
@@ -42,6 +49,8 @@ static POSES: Mutex<RoomPoses> = Mutex::new(RoomPoses {
     hands: [None, None],
     frame: 0,
     standing: false,
+    anchor: None,
+    yaw: 0.0,
 });
 
 /// The VR layer's side: this frame's poses.

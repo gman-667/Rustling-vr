@@ -577,6 +577,8 @@ impl Run {
                 hands: [scene[r].map(device_pose), scene[l].map(device_pose)],
                 frame: self.published,
                 standing: self.standing,
+                anchor: self.anchor.map(|a| vivecraft::Vec3::new(a.x, a.y, a.z)),
+                yaw: self.turn,
             });
         }
         let mut anchor = self.anchor.unwrap_or(h);
