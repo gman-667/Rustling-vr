@@ -1262,6 +1262,8 @@ pub struct Renderer {
     xr_eye_index: usize,
     xr_panel: Option<crate::xr_bridge::GuiPanel>,
     xr_gui: Option<xr_gui::XrGui>,
+    xr_radial_panel: Option<crate::xr_bridge::GuiPanel>,
+    xr_radial: Option<xr_gui::XrGui>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5409,6 +5411,8 @@ impl Renderer {
             xr_eye_index: 0,
             xr_panel: None,
             xr_gui: None,
+            xr_radial_panel: None,
+            xr_radial: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8390,6 +8394,7 @@ impl Renderer {
                     });
                     self.xr_eye_index = index;
                     self.xr_panel = eye.gui;
+                    self.xr_radial_panel = eye.radial;
                     rendered = self.draw_frame(frame, None, self.output);
                     if rendered.is_err() {
                         break;
@@ -8398,6 +8403,7 @@ impl Renderer {
                 self.xr_eye = None;
                 self.xr_hand = None;
                 self.xr_panel = None;
+                self.xr_radial_panel = None;
                 rendered
             }
             (None, None) => self.draw_frame(frame, None, self.output),
@@ -12850,9 +12856,40 @@ impl Renderer {
         target: &wgpu::TextureView,
         projection: Mat4,
     ) {
-        let Some(panel) = self.xr_panel else { return };
         let size = [self.config.width, self.config.height];
         let format = self.output.frame.overlay_format;
+        let end = frame.hud.vertices.len() as u32;
+        // Vivecraft's radial menu: the vertices from `xr_radial_from` on, on its own quad.
+        let gui_end = frame.hud.xr_radial_from.map_or(end, |from| from.min(end));
+        if let (Some(panel), Some(_)) = (self.xr_radial_panel, frame.hud.xr_radial_from) {
+            if self.xr_radial.as_ref().is_none_or(|g| g.format() != format) {
+                self.xr_radial = Some(xr_gui::XrGui::new(&self.device, format));
+            }
+            if let Some(radial) = self.xr_radial.as_mut() {
+                let picture = radial.begin(&self.device, encoder, size);
+                self.hud.draw_range(
+                    encoder,
+                    picture,
+                    None,
+                    &self.depth,
+                    frame.hud,
+                    size,
+                    gui_end..end,
+                    None,
+                );
+                radial.draw(
+                    &self.queue,
+                    encoder,
+                    target,
+                    self.xr_eye_index,
+                    projection,
+                    &panel,
+                    frame.hud.scale,
+                    1.0,
+                );
+            }
+        }
+        let Some(panel) = self.xr_panel else { return };
         if self.xr_gui.as_ref().is_none_or(|g| g.format() != format) {
             self.xr_gui = Some(xr_gui::XrGui::new(&self.device, format));
         }
@@ -12865,7 +12902,7 @@ impl Renderer {
             &self.depth,
             frame.hud,
             size,
-            0..frame.hud.vertices.len() as u32,
+            0..gui_end,
             None,
         );
         gui.draw(

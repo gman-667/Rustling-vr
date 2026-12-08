@@ -24,6 +24,8 @@ pub struct Eye {
     /// Vivecraft's GUI quad (the HUD, or the open screen), in the eye's own frame; None when
     /// none is drawn.
     pub gui: Option<GuiPanel>,
+    /// Vivecraft's radial menu's quad (`RadialHandler`), in the eye's own frame, while it shows.
+    pub radial: Option<GuiPanel>,
     /// The controllers (0 left, 1 right) as the eyes are given: each one's orientation and
     /// its place from the camera, in the game's axes. The held item and arm are drawn there.
     pub hands: [Option<([f32; 4], [f32; 3])>; 2],

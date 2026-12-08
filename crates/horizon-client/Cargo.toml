@@ -123,6 +123,8 @@ url = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # Starling VR (the `xr` feature): the game in an OpenXR app on Meta Quest.
 horizon-xr = { path = "../horizon-xr", optional = true }
+# Vivecraft's port (LGPL-3.0-or-later), for its radial menu and trackers in the game.
+vivecraft = { path = "../vivecraft", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # DirectX 12, where Vulkan has no adapter or device, or by choice (`graphicsApi`, graphics.rs).
@@ -176,7 +178,7 @@ alloc-count = ["horizon-threads/alloc-count"]
 # thread (`heap_by_tag_mb`). For measuring only: each block costs 16 bytes more.
 alloc-census = ["horizon-threads/alloc-census"]
 # Starling VR on Meta Quest: an OpenXR app with the game on a floating window (horizon-xr).
-xr = ["dep:horizon-xr"]
+xr = ["dep:horizon-xr", "dep:vivecraft"]
 # Compatibility with earlier experiment commands: main already uses mimalloc.
 windows-mimalloc = []
 # Opt-in Windows heap experiment; see docs/windows-allocators.md.

@@ -147,6 +147,10 @@ struct Run {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::Vulkan>,
     local: xr::Space,
+    /// `local` is STAGE: the floor at y 0 (Vivecraft's standing room).
+    standing: bool,
+    /// Frames published to Vivecraft (`provider::mcvr::publish`).
+    published: u64,
     view: xr::Space,
     controls: input::Controls,
     running: bool,
@@ -221,9 +225,19 @@ impl Bridge {
         let (session, waiter, stream) =
             unsafe { o.instance.create_session::<xr::Vulkan>(o.system, &info) }
                 .map_err(|e| format!("session: {e}"))?;
+        // Vivecraft's room is OpenVR's standing space: the floor at y 0, the play area's
+        // middle at the origin. OpenXR's STAGE is that; LOCAL (the head where it started)
+        // only where the runtime has no stage.
+        let room_kind = match session.enumerate_reference_spaces() {
+            Ok(kinds) if kinds.contains(&xr::ReferenceSpaceType::STAGE) => {
+                xr::ReferenceSpaceType::STAGE
+            }
+            _ => xr::ReferenceSpaceType::LOCAL,
+        };
+        log::info!("Starling VR: room space {room_kind:?}");
         let local = session
-            .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
-            .map_err(|e| format!("local space: {e}"))?;
+            .create_reference_space(room_kind, xr::Posef::IDENTITY)
+            .map_err(|e| format!("room space: {e}"))?;
         let view = session
             .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
             .map_err(|e| format!("view space: {e}"))?;
@@ -243,6 +257,8 @@ impl Bridge {
             blit: None,
             hands: None,
             hands_failed: false,
+            standing: room_kind == xr::ReferenceSpaceType::STAGE,
+            published: 0,
             pending: None,
             stereo: None,
             stereo_frame: None,
@@ -549,6 +565,20 @@ impl Run {
             Some([tip.x, tip.y, tip.z])
         });
         self.body.update(h.y, tips);
+        // MCVR's poses, in the room, for Vivecraft's trackers on the game's side.
+        {
+            let (scene, r, l) = (&self.controls.scene.hands, 1, 0);
+            self.published += 1;
+            vivecraft::provider::mcvr::publish(vivecraft::provider::mcvr::RoomPoses {
+                hmd: Some(device_pose(head.pose)),
+                eyes: [Some(device_pose(views[0].pose)), Some(device_pose(views[1].pose))],
+                controllers: [scene[r].map(device_pose), scene[l].map(device_pose)],
+                // Guess: the aim poses stand in for the grips until grip spaces are bound.
+                hands: [scene[r].map(device_pose), scene[l].map(device_pose)],
+                frame: self.published,
+                standing: self.standing,
+            });
+        }
         let mut anchor = self.anchor.unwrap_or(h);
         input::update_room(|[mx, mz]| {
             if mx != 0.0 || mz != 0.0 {
@@ -589,6 +619,15 @@ impl Run {
             .then_some(self.controls.cursor())
             .flatten()
             .map(|[x, y]| [(x / f64::from(pixels[0])) as f32, (y / f64::from(pixels[1])) as f32]);
+        // RadialHandler's quad, while the menu shows (the game sets it): GuiHandler.guiScale wide.
+        let radial_quad = vivecraft::provider::mcvr::radial_quad().map(|(position, rotation)| {
+            vivecraft::gameplay::screenhandlers::gui_handler::GuiQuad {
+                position,
+                rotation,
+                scale: self.gui.gui_scale,
+                alpha: 1.0,
+            }
+        });
         let hand_poses = self.controls.scene.hands.map(|pose| {
             let pose = pose?;
             let r = math::multiply(world, pose.orientation);
@@ -621,6 +660,24 @@ impl Run {
                     view.fov.angle_down.tan(),
                 ],
                 side: if i == 0 { -half } else { half },
+                radial: radial_quad.map(|quad| {
+                    let p = quad.position;
+                    let centre =
+                        math::inverse_transform(view.pose, xr::Vector3f { x: p.x, y: p.y, z: p.z });
+                    let r = quad.rotation;
+                    let rotation = math::multiply(
+                        math::conjugate(view.pose.orientation),
+                        xr::Quaternionf { x: r.x, y: r.y, z: r.z, w: r.w },
+                    );
+                    let size = quad.size(aspect);
+                    xr_bridge::GuiPanel {
+                        rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
+                        centre: [centre.x, centre.y, centre.z],
+                        size: [size.x, size.y],
+                        alpha: 1.0,
+                        cursor: None,
+                    }
+                }),
                 gui: quad.map(|quad| {
                     let p = quad.position;
                     let centre =

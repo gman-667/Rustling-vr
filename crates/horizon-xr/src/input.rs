@@ -347,6 +347,19 @@ impl Controls {
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
         let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
+        // The buttons as Vivecraft's bindings read them, for its handlers on the game's side.
+        vivecraft::provider::mcvr::publish_buttons(vivecraft::provider::mcvr::Buttons {
+            trigger: [self.triggers[1], self.triggers[0]],
+            grip: [self.squeezes[1], self.squeezes[0]],
+            primary: [a, x],
+            secondary: [b, y],
+            stick_click: [clicks[1], clicks[0]],
+            stick: [stick[1], stick[0]],
+            ingame: world,
+        });
+        // Vivecraft's radial menu or keyboard is up: their action set (`keyboard`) takes the
+        // triggers and grips, so the game's attack, use and hotbar keys don't see them.
+        let overlay = vivecraft::provider::mcvr::radial_quad().is_some();
         let vivecraft_gui = !world && gui.is_some();
         if vivecraft_gui && let Some(gui) = gui.as_mut() {
             self.pointing = 1;
@@ -442,16 +455,16 @@ impl Controls {
                 // Android's y axes grow downwards.
                 y: -stick[0][1],
                 ltrigger: if a { 1.0 } else { 0.0 },
-                rtrigger: trigger[1],
+                rtrigger: if overlay { 0.0 } else { trigger[1] },
                 ..Axes::default()
             };
             let buttons = vec![
                 (Button::South, clicks[0]),
                 (Button::North, x),
-                (Button::DPadRight, b),
+                // B is Vivecraft's radial menu (`vivecraft.key.radialmenu`), on the game's side.
                 (Button::Start, y || menu),
-                (Button::LeftBumper, grip(0)),
-                (Button::RightBumper, grip(1)),
+                (Button::LeftBumper, grip(0) && !overlay),
+                (Button::RightBumper, grip(1) && !overlay),
                 (Button::RightStick, clicks[1]),
             ];
             (axes, buttons)

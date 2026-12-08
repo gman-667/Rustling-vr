@@ -2369,6 +2369,9 @@ pub struct HudBatch {
     pub blur_at: u32,
     /// Player object profiles encountered while painting text this frame.
     pub inline_profiles: Vec<std::sync::Arc<serde_json::Value>>,
+    /// Starling VR: the first vertex of Vivecraft's radial menu, drawn on its own quad
+    /// (`RadialHandler.Framebuffer`) rather than with the rest of the GUI.
+    pub xr_radial_from: Option<u32>,
 }
 /// How a run of HUD vertices blends and tests depth.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2450,6 +2453,7 @@ impl HudBatch {
             game_time: 0.0,
             blur_at: 0,
             inline_profiles: Vec::new(),
+            xr_radial_from: None,
         }
     }
     /// Draw the vertices added since `start` with the inverting blend.
@@ -6080,6 +6084,7 @@ texture=wide",
                 game_time: 0.0,
                 blur_at: 0,
                 inline_profiles: Vec::new(),
+                xr_radial_from: None,
             };
             for (image_width, image_height) in [(195, 136), (176, 166), (176, 222)] {
                 assert_eq!(
