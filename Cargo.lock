@@ -2883,6 +2883,7 @@ dependencies = [
  "log",
  "ndk-context",
  "openxr",
+ "serde_json",
  "wgpu",
 ]
 

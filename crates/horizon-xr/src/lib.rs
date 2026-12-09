@@ -15,6 +15,7 @@ pub mod ext;
 mod hands;
 mod input;
 mod math;
+mod models;
 
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
@@ -83,6 +84,8 @@ fn open() -> Result<Opened, String> {
     let mut extensions = xr::ExtensionSet::default();
     extensions.khr_vulkan_enable = true;
     extensions.khr_android_create_instance = true;
+    // The runtime's controller models (Quest 3's Touch Plus on a Quest 3), when it offers them.
+    extensions.fb_render_model = available.fb_render_model;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -641,8 +644,12 @@ impl Run {
                 cursor,
             }
         };
-        let hand_poses = self.controls.scene.hands.map(|pose| {
-            let pose = pose?;
+        // The hands and held items sit on the grips (QuestCraft's controller pose), where the
+        // controllers' models are; the aims are for pointing.
+        let grips = self.controls.scene.grips;
+        let aims = self.controls.scene.hands;
+        let hand_poses = [0, 1].map(|i| {
+            let pose = grips[i].or(aims[i])?;
             let r = math::multiply(world, pose.orientation);
             let p = pose.position;
             let o = math::rotate(

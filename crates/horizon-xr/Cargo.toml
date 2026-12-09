@@ -15,6 +15,8 @@ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parki
 # wgpu-hal's own version, for the raw Vulkan handles the session is made with.
 ash = "0.38"
 log = "0.4"
+# The runtime's controller models are binary glTF: its JSON chunk.
+serde_json = "1"
 # The VM and activity android-activity keeps, which the loader needs on Android.
 ndk-context = "0.1.1"
 horizon-client-render = { path = "../horizon-client-render", default-features = false }

@@ -162,6 +162,7 @@ pub(crate) struct Controls {
     set: xr::ActionSet,
     /// Kept alive for its spaces.
     _aim: xr::Action<xr::Posef>,
+    _grip: xr::Action<xr::Posef>,
     trigger: xr::Action<f32>,
     squeeze: xr::Action<f32>,
     stick: xr::Action<xr::Vector2f>,
@@ -173,6 +174,8 @@ pub(crate) struct Controls {
     menu: xr::Action<bool>,
     hands: [xr::Path; 2],
     aim_spaces: [xr::Space; 2],
+    /// The grips' spaces: the runtime's controller models sit on them.
+    grip_spaces: [xr::Space; 2],
     /// The hand that points: the one whose trigger was pulled last (the right one first).
     pointing: usize,
     cursor: Option<[f64; 2]>,
@@ -202,6 +205,7 @@ impl Controls {
         let hands = [left, right];
         let set = instance.create_action_set("starling", "Starling", 0)?;
         let aim = set.create_action::<xr::Posef>("aim", "Aim", &hands)?;
+        let grip = set.create_action::<xr::Posef>("grip", "Grip pose", &hands)?;
         let trigger = set.create_action::<f32>("trigger", "Trigger", &hands)?;
         let squeeze = set.create_action::<f32>("squeeze", "Grip", &hands)?;
         let stick = set.create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)?;
@@ -216,6 +220,7 @@ impl Controls {
         for side in ["left", "right"] {
             let at = |input: &str| path(&format!("/user/hand/{side}/input/{input}"));
             bindings.push(xr::Binding::new(&aim, at("aim/pose")?));
+            bindings.push(xr::Binding::new(&grip, at("grip/pose")?));
             bindings.push(xr::Binding::new(&trigger, at("trigger/value")?));
             bindings.push(xr::Binding::new(&squeeze, at("squeeze/value")?));
             bindings.push(xr::Binding::new(&stick, at("thumbstick")?));
@@ -235,9 +240,15 @@ impl Controls {
             aim.create_space(session, left, xr::Posef::IDENTITY)?,
             aim.create_space(session, right, xr::Posef::IDENTITY)?,
         ];
+        let grip_spaces = [
+            grip.create_space(session, left, xr::Posef::IDENTITY)?,
+            grip.create_space(session, right, xr::Posef::IDENTITY)?,
+        ];
         Ok(Self {
             set,
             _aim: aim,
+            _grip: grip,
+            grip_spaces,
             trigger,
             squeeze,
             stick,
@@ -339,6 +350,18 @@ impl Controls {
             }
         }
         self.scene.hands = hands;
+        let mut grips = [None, None];
+        for (hand, space) in self.grip_spaces.iter().enumerate() {
+            if let Ok(location) = space.locate(local, time)
+                && location.location_flags.contains(
+                    xr::SpaceLocationFlags::POSITION_VALID
+                        | xr::SpaceLocationFlags::ORIENTATION_VALID,
+                )
+            {
+                grips[hand] = Some(location.pose);
+            }
+        }
+        self.scene.grips = grips;
         self.scene.laser = None;
         self.cursor_uv = None;
         // The pointer, on a screen: the aiming hand's ray on the window.

@@ -237,12 +237,17 @@ def openxr_loader(out, abi=ABI):
 def vr_manifest(manifest):
     """The manifest of Starling VR: the game's activity is the headset's immersive app (Meta's
     com.oculus.intent.category.VR), started by the launcher's 2D activity as it starts the game on a
-    phone; head tracking is used, never required."""
+    phone; head tracking is used, never required, and the runtime's controller models are asked
+    for."""
     manifest = manifest.replace(
         '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />',
         '<uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n'
         '    <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" '
-        'android:required="false" />',
+        'android:required="false" />\n'
+        # The runtime's own controller models (XR_FB_render_model), drawn in the headset: Meta's
+        # runtime offers the extension only to an app that declares both.
+        '    <uses-feature android:name="com.oculus.feature.RENDER_MODEL" android:required="false" />\n'
+        '    <uses-permission android:name="com.oculus.permission.RENDER_MODEL" />',
     )
     game = 'android:name="io.github.juanluci.starling.GameActivity"'
     if game not in manifest:
