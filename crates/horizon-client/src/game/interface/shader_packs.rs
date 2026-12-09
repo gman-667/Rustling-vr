@@ -700,6 +700,7 @@ impl Game<'_> {
             mood: self.ambience.moodiness,
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
+            headset: None,
         }
     }
 

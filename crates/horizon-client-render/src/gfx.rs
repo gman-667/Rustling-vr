@@ -12425,6 +12425,15 @@ impl Renderer {
             // Below the screen's size `final` works at the world's size too (a program reading
             // the buffers by pixel lines up), and the picture goes up sharper than a stretch.
             let upscale = self.world_post.upscales_pack();
+            // Starling VR: the pack draws from the eye being drawn.
+            let pack_inputs = pack_uniforms::PackInputs {
+                headset: self.xr_eye.map(|eye| pack_uniforms::PackEye {
+                    view: eye.view,
+                    projection: eye.projection,
+                    index: self.xr_eye_index,
+                }),
+                ..frame.pack
+            };
             post.run(
                 &self.device,
                 &self.queue,
@@ -12433,7 +12442,7 @@ impl Renderer {
                 depth,
                 if upscale { color } else { &view_target },
                 frame,
-                &frame.pack,
+                &pack_inputs,
                 size,
                 if upscale {
                     size

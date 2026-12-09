@@ -97,6 +97,34 @@ pub struct PackInputs {
     /// A scripted clock (`screenshot-sequence`): taken before `still_ticks` and the wall
     /// clock, and smoothed values move by its `delta`.
     pub frame_timing: Option<FrameTiming>,
+    /// Starling VR: the headset's eye being drawn. The pack's model-view and projection are
+    /// that eye's, not the flat camera's, and each eye keeps its own previous frame.
+    pub headset: Option<PackEye>,
+}
+
+/// One headset eye, for the pack's matrices.
+#[derive(Clone, Copy, Debug)]
+pub struct PackEye {
+    /// Camera-relative world to the eye (its rotation and its offset from the camera).
+    pub view: Mat4,
+    /// The eye's reversed-Z wgpu projection (`View::headset`); its x and y terms are kept.
+    pub projection: Mat4,
+    /// 0 left, 1 right.
+    pub index: usize,
+}
+
+/// A headset eye's GL projection (depth -1..1, near 0.05) from its wgpu one: the asymmetric
+/// lens's x and y terms are the same, only the depth terms differ.
+fn eye_projection(eye: &PackEye, far: f32) -> (Mat4, Mat4) {
+    let (near, far) = (0.05f32, far);
+    let p = eye.projection;
+    let m = Mat4::from_cols(
+        Vec4::new(p.x_axis.x, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, p.y_axis.y, 0.0, 0.0),
+        Vec4::new(p.z_axis.x, p.z_axis.y, (far + near) / (near - far), -1.0),
+        Vec4::new(0.0, 0.0, 2.0 * far * near / (near - far), 0.0),
+    );
+    (m, m.inverse())
 }
 
 /// One frame of a scripted pack clock: the frame's number from 1, the seconds since frame 1,
@@ -433,6 +461,8 @@ pub struct FrameUniforms {
     /// carry their smoothing and randoms.
     custom_restart: Option<u64>,
     previous: Option<(glam::DVec3, Mat4, Mat4)>,
+    /// Starling VR: the right eye's previous frame (`previous` is the left's).
+    previous_eye: Option<(glam::DVec3, Mat4, Mat4)>,
     wetness: f32,
     eye_smooth: [f32; 2],
     /// `depthtex0` at the screen's centre as last read back, and `centerDepthSmooth`.
@@ -459,6 +489,7 @@ impl Default for FrameUniforms {
             frame: 0,
             custom_restart: None,
             previous: None,
+            previous_eye: None,
             wetness: 0.0,
             eye_smooth: [0.0; 2],
             center_depth_raw: None,
@@ -793,8 +824,17 @@ impl FrameUniforms {
     /// This frame's values for a render size of `size` pixels.
     pub fn update(&mut self, frame: &Frame, inputs: &PackInputs, size: [u32; 2]) {
         let now = std::time::Instant::now();
-        let measured = self.last.map_or(0.0, |l| (now - l).as_secs_f32());
-        self.last = Some(now);
+        // Starling VR: the right eye is the same moment as the left: no time passes for it,
+        // and `frameCounter` moves once a stereo frame, after the right eye.
+        let second_eye = inputs.headset.is_some_and(|e| e.index == 1);
+        let measured = if second_eye {
+            0.0
+        } else {
+            self.last.map_or(0.0, |l| (now - l).as_secs_f32())
+        };
+        if !second_eye {
+            self.last = Some(now);
+        }
         self.custom_restart = match inputs.frame_timing {
             Some(timing) => (timing.counter <= 1).then_some(0),
             None => inputs.still_ticks,
@@ -813,20 +853,34 @@ impl FrameUniforms {
         // then read the same texel as in Iris (#8464).
         let (rotation, rotation_inverse) =
             crate::camera::view_rotation_matrix(frame.yaw, frame.pitch);
-        let (view, view_inverse) = if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
+        let (view, view_inverse) = if let Some(eye) = &inputs.headset {
+            (eye.view, eye.view.inverse())
+        } else if frame.bob == Mat4::IDENTITY && frame.spin == Mat4::IDENTITY {
             (rotation, rotation_inverse)
         } else {
             let view = frame.bob * frame.spin * rotation;
             (view, view.inverse())
         };
-        let (projection, projection_inverse) =
-            pack_projection(frame.fov_degrees, aspect, frame.depth_far);
+        let (projection, projection_inverse) = match &inputs.headset {
+            Some(eye) => eye_projection(eye, frame.depth_far),
+            None => pack_projection(frame.fov_degrees, aspect, frame.depth_far),
+        };
         let camera = frame.camera.as_vec3();
-        let first_frame = self.previous.is_none();
+        // Each headset eye reprojects from its own last frame, not the other eye's.
+        let slot = inputs.headset.map_or(0, |e| e.index.min(1));
+        if inputs.headset.is_none() {
+            self.previous_eye = None;
+        }
+        let previous = if slot == 1 { self.previous_eye } else { self.previous };
+        let first_frame = previous.is_none();
         let (previous_exact, previous_view, previous_projection) =
-            self.previous.unwrap_or((frame.camera, view, projection));
+            previous.unwrap_or((frame.camera, view, projection));
         let previous_camera = previous_exact.as_vec3();
-        self.previous = Some((frame.camera, view, projection));
+        if slot == 1 {
+            self.previous_eye = Some((frame.camera, view, projection));
+        } else {
+            self.previous = Some((frame.camera, view, projection));
+        }
         // The camera's whole blocks and the rest, exact however far from the origin.
         let whole = |p: glam::DVec3| p.floor();
         let int = |p: glam::DVec3| Value::i(&whole(p).as_ivec3().to_array());
@@ -1047,7 +1101,9 @@ impl FrameUniforms {
         };
         self.values.clear();
         self.values.extend(NAMES.iter().map(|n| value(n)));
-        self.frame = (self.frame + 1) % 720_720;
+        if inputs.headset.is_none_or(|e| e.index == 1) {
+            self.frame = (self.frame + 1) % 720_720;
+        }
     }
 
     /// Whether the shadow map was drawn near `camera`, so a frame may keep it: a teleport draws
