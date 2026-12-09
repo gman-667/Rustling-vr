@@ -52,15 +52,21 @@ pub struct Vivecraft {
     gui: GuiHandler,
     /// A screen was open over the world last frame.
     screen_open: bool,
+    /// The origin was reset: an open screen goes in front of the head again.
+    reset: bool,
 }
 
 impl Extension for Vivecraft {
     fn begin(&mut self, frame: &ext::Frame) {
         // ClientDataHolder.vrSettings: the menus change them, so read them each frame.
         self.settings = mod_vivecraft::settings::shared().clone();
-        if mcvr::take_reset_position() {
-            // MCVR.resetPosition: not ported yet (the play area's origin is the runtime's).
-            log::info!("Vivecraft: Reset Origin asked for; not ported yet");
+        if std::mem::take(&mut self.reset) && frame.screen_open && self.screen_open {
+            // The room moved under the screen (`reset_origin`, applied before this frame's
+            // poses): it opens again in front of the head, as GuiHandler.onScreenChanged places it.
+            let ctx = context(frame, &self.settings);
+            let mut shared = mod_vivecraft::settings::shared();
+            self.gui.on_screen_changed(&mut shared, &ctx, None, Some(ScreenKind::Other), false);
+            self.settings = shared.clone();
         }
         if frame.screen_open != self.screen_open {
             let ctx = context(frame, &self.settings);
@@ -77,6 +83,13 @@ impl Extension for Vivecraft {
     }
 
     fn buttons(&mut self, b: &ext::Buttons) {
+        // MCVR.resetPosition (VR Settings' Reset Origin): the headset re-centres the room on the
+        // head from the next frame. Read here, as the buttons come on the menus too.
+        if mcvr::take_reset_position() {
+            horizon_xr::reset_origin();
+            self.reset = true;
+            log::info!("Vivecraft: origin reset");
+        }
         mcvr::publish_buttons(mcvr::Buttons {
             trigger: b.trigger,
             grip: b.grip,

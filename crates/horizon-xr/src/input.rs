@@ -151,6 +151,63 @@ pub(crate) fn steer(angle: f32) {
     pad.axes.y = (-y).clamp(-1.0, 1.0);
 }
 
+/// A haptic pulse waiting for the controllers.
+#[derive(Clone, Copy, Debug)]
+struct Pulse {
+    /// 0 left, 1 right.
+    hand: usize,
+    /// When it starts.
+    at: std::time::Instant,
+    /// Seconds.
+    duration: f32,
+    /// Hz; 0 leaves it to the runtime.
+    frequency: f32,
+    /// 0..1.
+    amplitude: f32,
+}
+
+static PULSES: Mutex<Vec<Pulse>> = Mutex::new(Vec::new());
+
+/// The most pulses kept waiting (a game sending them faster than frames go by loses the oldest).
+const PULSE_QUEUE: usize = 64;
+
+/// Vibrates a controller (`hand` 0 left, 1 right, as [`hand_aim`]) for `duration` seconds at
+/// `frequency` Hz (0: the runtime's choice) and `amplitude` (0..1), starting `delay` seconds
+/// from now, as Vivecraft's `MCVR.triggerHapticPulse(controller, durationSeconds, frequency,
+/// amplitude, delaySeconds)` queues one on its `HapticScheduler`. Safe from any thread: the
+/// pulse is queued and goes to the runtime when the controllers are next read (each frame); a
+/// pulse replaces the one the hand is playing. Nothing happens without a headset.
+pub fn haptic_pulse(hand: usize, duration: f32, frequency: f32, amplitude: f32, delay: f32) {
+    if hand > 1 || !(duration > 0.0) {
+        return;
+    }
+    let at = std::time::Instant::now()
+        + std::time::Duration::from_secs_f32(if delay > 0.0 { delay.min(60.0) } else { 0.0 });
+    let mut pulses = PULSES.lock().unwrap_or_else(|e| e.into_inner());
+    if pulses.len() >= PULSE_QUEUE {
+        pulses.remove(0);
+    }
+    pulses.push(Pulse {
+        hand,
+        at,
+        duration: duration.min(60.0),
+        frequency: frequency.max(0.0),
+        amplitude: amplitude.clamp(0.0, 1.0),
+    });
+}
+
+/// The pulses due now, taken off the queue.
+fn due_pulses() -> Vec<Pulse> {
+    let mut pulses = PULSES.lock().unwrap_or_else(|e| e.into_inner());
+    if pulses.is_empty() {
+        return Vec::new();
+    }
+    let now = std::time::Instant::now();
+    let (due, waiting) = pulses.drain(..).partition(|p| p.at <= now);
+    *pulses = waiting;
+    due
+}
+
 const PRESS: f32 = 0.6;
 const RELEASE: f32 = 0.4;
 
@@ -172,6 +229,8 @@ pub(crate) struct Controls {
     x: xr::Action<bool>,
     y: xr::Action<bool>,
     menu: xr::Action<bool>,
+    /// The controllers' vibration (`/output/haptic`), for [`haptic_pulse`].
+    haptic: xr::Action<xr::Haptic>,
     hands: [xr::Path; 2],
     aim_spaces: [xr::Space; 2],
     /// The grips' spaces: the runtime's controller models sit on them.
@@ -215,6 +274,7 @@ impl Controls {
         let x = set.create_action::<bool>("x", "X", &[])?;
         let y = set.create_action::<bool>("y", "Y", &[])?;
         let menu = set.create_action::<bool>("menu", "Menu", &[])?;
+        let haptic = set.create_action::<xr::Haptic>("haptic", "Vibration", &hands)?;
         let path = |p: &str| instance.string_to_path(p);
         let mut bindings = Vec::new();
         for side in ["left", "right"] {
@@ -225,6 +285,10 @@ impl Controls {
             bindings.push(xr::Binding::new(&squeeze, at("squeeze/value")?));
             bindings.push(xr::Binding::new(&stick, at("thumbstick")?));
             bindings.push(xr::Binding::new(&stick_click, at("thumbstick/click")?));
+            bindings.push(xr::Binding::new(
+                &haptic,
+                path(&format!("/user/hand/{side}/output/haptic"))?,
+            ));
         }
         bindings.push(xr::Binding::new(&a, path("/user/hand/right/input/a/click")?));
         bindings.push(xr::Binding::new(&b, path("/user/hand/right/input/b/click")?));
@@ -258,6 +322,7 @@ impl Controls {
             x,
             y,
             menu,
+            haptic,
             hands,
             aim_spaces,
             pointing: 1,
@@ -273,6 +338,27 @@ impl Controls {
             triggers: [false; 2],
             squeezes: [false; 2],
         })
+    }
+
+    /// Sends the queued haptic pulses that are due to the controllers ([`haptic_pulse`]).
+    fn apply_pulses(&self, session: &xr::Session<xr::Vulkan>) {
+        for pulse in due_pulses() {
+            let nanos = (f64::from(pulse.duration) * 1.0e9) as i64;
+            let vibration = xr::HapticVibration::new()
+                .duration(xr::Duration::from_nanos(nanos.max(1)))
+                .frequency(if pulse.frequency > 0.0 {
+                    pulse.frequency
+                } else {
+                    xr::FREQUENCY_UNSPECIFIED
+                })
+                .amplitude(pulse.amplitude);
+            if let Err(err) = self
+                .haptic
+                .apply_feedback(session, self.hands[pulse.hand], &vibration)
+            {
+                log::debug!("Starling VR: haptic pulse: {err}");
+            }
+        }
     }
 
     /// Where the pointer last put the mouse, in the window's pixels.
@@ -297,6 +383,7 @@ impl Controls {
         mut gui: Option<GuiMouse<'_>>,
     ) -> xr::Result<()> {
         session.sync_actions(&[xr::ActiveActionSet::new(&self.set)])?;
+        self.apply_pulses(session);
         let f32_of = |action: &xr::Action<f32>, hand| {
             action
                 .state(session, hand)

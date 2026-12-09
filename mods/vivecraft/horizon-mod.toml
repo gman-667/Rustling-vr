@@ -90,3 +90,30 @@ selector = "self.sync_player_body"
 require = 1
 helper = "src/mixins/tick.rs"
 bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
+# The world's geometry of a view, once the mods' is in: Vivecraft's teleport arc
+# (`GameRenderer.renderTeleportArc`), drawn with the world's quads for both eyes.
+[[native.mixin]]
+id = "arc"
+target = "horizon_client::game::Game<'_>::render_with"
+kind = "AFTER_CALL"
+selector = "self.fill_world_geometry"
+require = 1
+helper = "src/mixins/arc.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "draw", ty = "&mut horizon_client::world_geometry::WorldGeometry", value = "$local_mut:world_geometry:0" },
+    { name = "title", ty = "bool", value = "title" },
+]
+
+# The look the server hears with a use (`interaction_rotation`): the bow's aim while an arrow is
+# notched (`NetworkHelper.overrideLook` with `VRPlayer.getRightClickLookOverride`).
+[[native.mixin]]
+id = "look"
+target = "horizon_client::game::Game<'_>::interaction_rotation"
+kind = "RETURN"
+helper = "src/mixins/look.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "(f32, f32)", value = "$value" },
+]

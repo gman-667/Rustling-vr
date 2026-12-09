@@ -1,7 +1,14 @@
-//! Starling VR: Vivecraft's body trackers (`JumpTracker`, `RunTracker`, `SneakTracker`,
-//! `SwimTracker`, `CrawlTracker`) on the local player, once a client tick, in the order
-//! `VRPlayer.trackers` runs them (jump, run, sneak, swim, crawl), with the `MCVR` pose histories
-//! they read (`hmdPivotHistory`, `controllerHistory`).
+//! Starling VR: Vivecraft's body trackers (`ClimbTracker`, `JumpTracker`, `RunTracker`,
+//! `SneakTracker`, `SwimTracker`, `CrawlTracker`) on the local player, once a client tick, in the
+//! order `VRPlayer.trackers` runs them (climb, jump, run, sneak, swim, crawl), with the `MCVR`
+//! pose histories they read (`hmdPivotHistory`, `controllerHistory`).
+//!
+//! Climbing (`ClimbTracker`, Vivecraft's "Roomscale Climbing", on by default): a hand that
+//! reaches into a ladder or a vine on a wall grabs it (no button: a hand in the block latches,
+//! as Vivecraft's does without Climb Claws), and while it holds on the player hangs there and
+//! moves against the hand's moves in the room, so pulling the hand down climbs up. The tracker
+//! works in f32 world coordinates; here they are counted from a block near the player
+//! (`climb_base`), so that far from the world's origin a hand's centimetres are not lost.
 //!
 //! Vivecraft runs its trackers at the end of `LocalPlayer.aiStep` (`VRPlayer.tick`), so what they
 //! do reaches the next tick's input and travel. Here they run just before the player moves,
@@ -14,7 +21,10 @@ use std::time::Instant;
 
 use mod_vivecraft::Quat;
 use mod_vivecraft::Vec3 as RVec3;
-use mod_vivecraft::gameplay::trackers::climb_tracker::ClimbTracker;
+use glam::IVec3;
+use horizon_core::geometry::Axis;
+use horizon_world::collision_context::EntityContextKind;
+use mod_vivecraft::gameplay::trackers::climb_tracker::{ClimbBlock, ClimbTracker, ClimbWorld};
 use mod_vivecraft::gameplay::trackers::crawl_tracker::{CrawlTracker, CrawlWorld};
 use mod_vivecraft::gameplay::trackers::jump_tracker::{JumpTracker, JumpWorld};
 use mod_vivecraft::gameplay::trackers::run_tracker::{RunTracker, RunWorld};
@@ -22,8 +32,10 @@ use mod_vivecraft::gameplay::trackers::sneak_tracker::{
     SneakTracker, SneakWorld, get_player_height,
 };
 use mod_vivecraft::gameplay::trackers::swim_tracker::{SwimTracker, SwimWorld};
-use mod_vivecraft::gameplay::trackers::swing_tracker::Vec3History;
-use mod_vivecraft::gameplay::trackers::teleport_tracker::VRData;
+use mod_vivecraft::gameplay::trackers::swing_tracker::{ClimbState, Vec3History};
+use mod_vivecraft::gameplay::trackers::teleport_tracker::{
+    Aabb as VrAabb, Direction as VrDirection, VRData,
+};
 use mod_vivecraft::provider::mcvr;
 use mod_vivecraft::settings::vr_settings::FreeMove;
 use mod_vivecraft::utils::math::DevicePose;
@@ -43,10 +55,13 @@ struct BodyState {
     sneak: SneakTracker,
     swim: SwimTracker,
     crawl: CrawlTracker,
-    /// `mc.climbTracker`, which `JumpTracker.doProcess` sets `forceActivate` on with Jump Boots.
-    /// Jump Boots need a Vivecraft server, which Starling never sees (`server_allows_climbey`),
-    /// so nothing reads this one.
+    /// `mc.climbTracker` (`JumpTracker.doProcess` also sets its `forceActivate`, with Jump
+    /// Boots, which need a Vivecraft server Starling never sees).
     climb: ClimbTracker,
+    /// The block the climb tracker's coordinates count from (its world positions are f32).
+    climb_base: Option<IVec3>,
+    /// The climb tracker holds the player's gravity off (`setNoGravity(true)`).
+    no_gravity: bool,
     hist: Histories,
     /// The frame of poses last added to the histories.
     last_frame: Option<u64>,
@@ -65,6 +80,8 @@ impl BodyState {
             swim: SwimTracker::default(),
             crawl: CrawlTracker::default(),
             climb: ClimbTracker::default(),
+            climb_base: None,
+            no_gravity: false,
             hist: Histories::default(),
             last_frame: None,
             start: Instant::now(),
@@ -75,12 +92,45 @@ impl BodyState {
 
 static BODY: Mutex<Option<BodyState>> = Mutex::new(None);
 
+/// What the hands' trackers read of this tick's climb and jump trackers: `isGrabbingLadder(c)`
+/// (the Climb Claws parts are never on: no Vivecraft server) and `jumpTracker.isjumping()`.
+static CLIMB_STATE: Mutex<(ClimbState, bool)> = Mutex::new((
+    ClimbState {
+        grabbing_ladder: [false; 2],
+        climbey_climb: false,
+        climbey_grab_down: [false; 2],
+    },
+    false,
+));
+
+/// The climb tracker's state for the swing and backpack trackers, and whether the jump
+/// tracker has the player jumping, as this tick's body trackers left them.
+pub(in crate::game) fn vivecraft_climb_state() -> (ClimbState, bool) {
+    *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `player.setNoGravity(off)`. Guess: Starling's player has no `noGravity` flag, so the
+/// gravity attribute is cancelled with a modifier of its own instead (the same fall speed: 0).
+fn set_player_no_gravity(p: &mut PlayerMotion, off: bool) {
+    if let Err(e) = p.set_modifier(
+        "minecraft:gravity",
+        "vivecraft:climbing",
+        -1.0,
+        "add_multiplied_total",
+        off,
+    ) {
+        log::warn!("Starling VR: climbing gravity: {e}");
+    }
+}
+
 /// The game as the body trackers see it.
 struct BodyWorld<'a, 'g> {
     game: &'a mut Game<'g>,
     hist: &'a Histories,
     /// `Util.getMillis()` now.
     now: i64,
+    /// The block the climb tracker's world coordinates count from.
+    base: IVec3,
 }
 
 fn to_r(v: Vec3) -> RVec3 {
@@ -123,6 +173,55 @@ impl BodyWorld<'_, '_> {
     /// `mc.screen != null`: anything over the world (a screen, a dialog).
     fn screen_is_open(&self) -> bool {
         self.game.screen != Screen::Playing || self.game.dialog_open()
+    }
+
+    /// A world position in the climb tracker's coordinates (from `base`).
+    fn local(&self, v: Vec3) -> RVec3 {
+        let b = self.base.as_dvec3();
+        RVec3::new((v.x - b.x) as f32, (v.y - b.y) as f32, (v.z - b.z) as f32)
+    }
+
+    /// A climb tracker position in the world.
+    fn global(&self, v: RVec3) -> Vec3 {
+        let b = self.base.as_dvec3();
+        Vec3::new(
+            f64::from(v.x) + b.x,
+            f64::from(v.y) + b.y,
+            f64::from(v.z) + b.z,
+        )
+    }
+
+    /// A climb tracker block in the world, as the game's `[x, y, z]`.
+    fn block_at(&self, pos: IVec3) -> [i32; 3] {
+        (pos + self.base).to_array()
+    }
+
+    fn block_name(&self, pos: IVec3) -> &str {
+        let [x, y, z] = self.block_at(pos);
+        &self.game.res.facts().get(self.game.world.block(x, y, z)).name
+    }
+
+    /// `CollisionContext.of(player)`: the player's feet, sneak and main hand.
+    fn collision_context(&self) -> CollisionContext<'_> {
+        let g = &*self.game;
+        let main_hand = g.inventory.get(g.selected).and_then(Option::as_ref);
+        let (y, descending) = g
+            .player
+            .as_ref()
+            .map_or((0.0, false), |p| (p.position.y, p.shift_key_down));
+        CollisionContext::for_entity(
+            CollisionEntity {
+                identity: EntityIdentity(0),
+                kind: EntityContextKind::Player,
+                y,
+                descending,
+                main_hand: Some(CollisionItem {
+                    item: main_hand.map_or("minecraft:air", |s| &*s.item),
+                    count: main_hand.map_or(0, |s| s.count as i32),
+                }),
+            },
+            false,
+        )
     }
 }
 
@@ -199,8 +298,9 @@ impl JumpWorld for BodyWorld<'_, '_> {
     fn climbey_jump_down(&self) -> bool {
         false
     }
-    /// Starling's VR layer offers no haptics yet.
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _micros: i32) {}
+    fn trigger_haptic_pulse(&mut self, controller: usize, micros: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, micros);
+    }
     fn controller_net_movement(&self, c: usize, seconds: f64) -> RVec3 {
         self.hist.controller[c].net_movement(seconds, self.now)
     }
@@ -345,6 +445,234 @@ impl SwimWorld for BodyWorld<'_, '_> {
     }
 }
 
+impl ClimbWorld for BodyWorld<'_, '_> {
+    fn player_alive(&self) -> bool {
+        self.alive()
+    }
+    fn has_game_mode(&self) -> bool {
+        self.game.player.is_some()
+    }
+    fn free_move(&self) -> bool {
+        FREE_MOVE
+    }
+    fn is_passenger(&self) -> bool {
+        self.passenger()
+    }
+    /// `zza`: last tick's forward input after `modifyInput`.
+    fn zza(&self) -> f32 {
+        self.player().map_or(0.0, |p| p.applied_input[1])
+    }
+    /// `xxa`: last tick's strafe input.
+    fn xxa(&self) -> f32 {
+        self.player().map_or(0.0, |p| p.applied_input[0])
+    }
+    /// Guess: as for Jump Boots, no Vivecraft server, so no Climb Claws: Vivecraft's climbing
+    /// on a vanilla server (ladders and vines, no grab button).
+    fn server_allows_climbey(&self) -> bool {
+        false
+    }
+    /// Only asked once the server allows Climb Claws (never, above).
+    fn climbey_climb_equipped(&self) -> bool {
+        false
+    }
+    fn climbey_jump_equipped(&self) -> bool {
+        false
+    }
+    fn on_ground(&self) -> bool {
+        self.grounded()
+    }
+    fn set_on_ground(&mut self, on_ground: bool) {
+        if let Some(p) = self.player_mut() {
+            p.ground.on_ground = on_ground;
+        }
+    }
+    fn flying(&self) -> bool {
+        self.player().is_some_and(|p| p.flying)
+    }
+    /// The Climb Claws grab binding (`keyClimbeyGrab`) is not bound in Starling.
+    fn set_climbey_grab_enabled(&mut self, _controller: usize, _enabled: bool) {}
+    fn climbey_grab_down(&self, _controller: usize) -> bool {
+        false
+    }
+    fn unpress_climbey_grab(&mut self, _controller: usize) {}
+    fn climbey_jump_down(&self) -> bool {
+        false
+    }
+    fn trigger_haptic_pulse(&mut self, controller: usize, micros: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, micros);
+    }
+    fn set_no_gravity(&mut self, no_gravity: bool) {
+        if let Some(p) = self.player_mut() {
+            set_player_no_gravity(p, no_gravity);
+        }
+    }
+    fn climb_block(&self, pos: IVec3) -> ClimbBlock {
+        let [x, y, z] = self.block_at(pos);
+        let state = self.game.world.block(x, y, z);
+        let name = &*self.game.res.facts().get(state).name;
+        let properties = self
+            .game
+            .pack
+            .assets
+            .registry
+            .state(state)
+            .map(|s| &s.properties);
+        let property = |key: &str| {
+            properties
+                .and_then(|p| p.get(key))
+                .map_or("", String::as_str)
+        };
+        match name {
+            "minecraft:ladder" => ClimbBlock::Ladder(match property("facing") {
+                "south" => VrDirection::South,
+                "west" => VrDirection::West,
+                "east" => VrDirection::East,
+                // A ladder's `FACING` is horizontal; north is its default.
+                _ => VrDirection::North,
+            }),
+            "minecraft:vine" => ClimbBlock::Vine {
+                north: property("north") == "true",
+                east: property("east") == "true",
+                south: property("south") == "true",
+                west: property("west") == "true",
+            },
+            _ => ClimbBlock::Other,
+        }
+    }
+    /// `getCollisionShape(level, pos)`'s bounds, under the empty collision context.
+    fn collision_bounds(&self, pos: IVec3) -> Option<VrAabb> {
+        let bounds = self.game.block_collision_shape(self.block_at(pos)).bounds()?;
+        let corner = |f: fn(Aabb, Axis) -> f64| {
+            RVec3::new(
+                f(bounds, Axis::X) as f32,
+                f(bounds, Axis::Y) as f32,
+                f(bounds, Axis::Z) as f32,
+            )
+        };
+        Some(VrAabb::new(corner(Aabb::min), corner(Aabb::max)))
+    }
+    fn can_occlude(&self, pos: IVec3) -> bool {
+        let [x, y, z] = self.block_at(pos);
+        self.game.res.facts().get(self.game.world.block(x, y, z)).can_occlude
+    }
+    fn block_id(&self, pos: IVec3) -> String {
+        self.block_name(pos).to_owned()
+    }
+    fn position(&self) -> RVec3 {
+        self.player().map_or(RVec3::ZERO, |p| self.local(p.position))
+    }
+    fn set_pos(&mut self, pos: RVec3) {
+        let at = self.global(pos);
+        if let Some(p) = self.player_mut() {
+            p.position = at;
+        }
+    }
+    fn set_old_pos(&mut self, pos: RVec3) {
+        let at = self.global(pos);
+        if let Some(p) = self.player_mut() {
+            p.old_position = at;
+        }
+    }
+    fn bounding_box(&self) -> VrAabb {
+        let Some(p) = self.player() else {
+            return VrAabb::new(RVec3::ZERO, RVec3::ZERO);
+        };
+        let b = p.bounds();
+        let at = |axis_of: fn(Aabb, Axis) -> f64| {
+            self.local(Vec3::new(
+                axis_of(b, Axis::X),
+                axis_of(b, Axis::Y),
+                axis_of(b, Axis::Z),
+            ))
+        };
+        VrAabb::new(at(Aabb::min), at(Aabb::max))
+    }
+    /// `level.noCollision(player, aabb)`: the blocks, as the player collides with them.
+    /// Guess: entity collisions (boats, shulkers) and the world border are left out.
+    fn no_collision(&self, aabb: &VrAabb) -> bool {
+        let bounds = Aabb::new(self.global(aabb.min), self.global(aabb.max));
+        let g = &*self.game;
+        let mut scene = collisions::SceneCollisions {
+            world: &g.world,
+            binding: g.collision,
+            subject: g
+                .player
+                .as_ref()
+                .map(|p| horizon_client::collisions::PowderSnowSubject {
+                    fall_distance: p.fall_distance,
+                    leather_boots: p.leather_boots,
+                    ..Default::default()
+                }),
+        };
+        collisions::no_collision_with_context(&mut scene, bounds, self.collision_context())
+    }
+    fn delta_movement(&self) -> RVec3 {
+        self.player().map_or(RVec3::ZERO, |p| to_r(p.velocity))
+    }
+    fn set_delta_movement(&mut self, v: RVec3) {
+        if let Some(p) = self.player_mut() {
+            p.velocity = to_h(v);
+        }
+    }
+    fn set_fall_distance(&mut self, d: f32) {
+        if let Some(p) = self.player_mut() {
+            p.fall_distance = f64::from(d);
+        }
+    }
+    fn cause_food_exhaustion(&mut self, amount: f32) {
+        if let Some(p) = self.player_mut() {
+            p.cause_food_exhaustion(amount);
+        }
+    }
+    /// `LocalPlayer.stepSound`: the block's step sound (snow on it wins), not for a liquid.
+    fn step_sound(&mut self, block: IVec3, _pos: RVec3) {
+        if matches!(self.block_name(block), "minecraft:water" | "minecraft:lava") {
+            return;
+        }
+        let above = block + IVec3::Y;
+        let at = if self.block_name(above) == "minecraft:snow" {
+            above
+        } else {
+            block
+        };
+        let at = self.block_at(at);
+        let state = self.game.world.block(at[0], at[1], at[2]);
+        let sounds = self
+            .game
+            .own_sound_type(at, state, mod_api::BlockSoundCause::Step);
+        // At the player (Vivecraft plays it where the hand grabbed).
+        self.game
+            .play_client_player_sound(&sounds.step, sounds.volume, sounds.pitch);
+    }
+    /// No-op, as in Vivecraft 1.18 (its particles are never added).
+    fn block_dust(&mut self, _pos: RVec3, _count: i32, _block: IVec3, _scale: f32, _velocity: f32) {}
+    /// Guess: single player (Starling's integrated server, "local") is Vivecraft's
+    /// `isLocalServer`.
+    fn is_local_server(&self) -> bool {
+        self.game
+            .remote
+            .as_ref()
+            .is_none_or(|r| r.session.address == "local")
+    }
+    /// Guess: the integrated server's player is not in the client's reach here; its fall
+    /// distance is left to the server (the client's own is reset each tick it holds on).
+    fn reset_server_player_fall_distance(&mut self) {}
+    /// No Vivecraft channel to send it on.
+    fn send_climbing_packet(&mut self) {}
+    fn controller_net_movement(&self, c: usize, seconds: f64) -> RVec3 {
+        self.hist.controller[c].net_movement(seconds, self.now)
+    }
+    fn controller_average_speed(&self, c: usize, seconds: f64) -> f64 {
+        self.hist.controller[c].average_speed(seconds, self.now)
+    }
+    fn jump_effect_amplifier(&self) -> Option<i32> {
+        self.player().and_then(|p| p.status.jump_boost)
+    }
+    /// Guess: the room meets the world at the player's eyes (`RoomPoses::anchor`), which
+    /// follow the player by themselves, as they do after Vivecraft's snap.
+    fn snap_room_origin_to_player_entity(&mut self, _reset: bool, _instant: bool) {}
+}
+
 impl CrawlWorld for BodyWorld<'_, '_> {
     /// Guess: `NetworkHelper.serverAllowsCrawling` comes from a Vivecraft server's handshake
     /// (its CRAWL packet has the server hold the swimming pose too); Starling speaks no
@@ -421,6 +749,13 @@ impl Game<'_> {
         // Not in VR, or no world: nothing to track, and the sneak this file held lets go.
         let Some(hmd) = poses.hmd.filter(|_| self.player.is_some()) else {
             self.vivecraft_hold_sneak(state, false);
+            if std::mem::take(&mut state.no_gravity)
+                && let Some(p) = self.player.as_mut()
+            {
+                set_player_no_gravity(p, false);
+            }
+            *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Default::default();
             return;
         };
 
@@ -483,6 +818,59 @@ impl Game<'_> {
             ..room_pre
         };
 
+        // The climb tracker's coordinates: from a block near the player, moved (with the
+        // tracker's world positions) once the player is 64 blocks from it.
+        let feet = self.player.as_ref().map_or(Vec3::new(0.0, 0.0, 0.0), |p| p.position);
+        let here = IVec3::new(
+            feet.x.floor() as i32,
+            feet.y.floor() as i32,
+            feet.z.floor() as i32,
+        );
+        let base = match state.climb_base {
+            Some(b) if (here - b).abs().max_element() <= 64 => b,
+            old => {
+                if let Some(old) = old {
+                    let shift = (here - old).as_vec3();
+                    for i in 0..2 {
+                        state.climb.latch_start[i] -= shift;
+                        state.climb.latch_start_body[i] -= shift;
+                    }
+                }
+                state.climb_base = Some(here);
+                here
+            }
+        };
+        // `vrdata_world_pre` for the climb tracker, which looks up blocks with it: in the world
+        // (from `base`), as the VR layer draws the hands, `eye + rotY(yaw)(p - anchor)`.
+        // Guess: at the world's scale 1, as the VR layer draws it.
+        let climb_world_pre = self.eye_position().map(|eye| {
+            let b = base.as_dvec3();
+            let eye = RVec3::new(
+                (eye[0] - b.x) as f32,
+                (eye[1] - b.y) as f32,
+                (eye[2] - b.z) as f32,
+            );
+            // The room point at the eyes, raised as `room_pre` is. Guess: before the VR layer
+            // has an anchor, the head is on it (as the VR layer does).
+            let anchor = poses.anchor.map_or(hmd.position, |a| a + RVec3::Y * lift);
+            let origin = eye - turn_pose(DevicePose { position: anchor, ..hmd }, rotation).position;
+            let at = |pose: DevicePose| {
+                let turned = turn_pose(pose, rotation);
+                DevicePose {
+                    position: turned.position + origin,
+                    ..turned
+                }
+            };
+            VRData {
+                hmd: at(hmd),
+                c0: at(controllers[0]),
+                c1: at(controllers[1]),
+                origin,
+                rotation_radians: rotation,
+                world_scale: 1.0,
+            }
+        });
+
         let BodyState {
             jump,
             run,
@@ -497,12 +885,21 @@ impl Game<'_> {
             game: self,
             hist,
             now,
+            base,
         };
 
+        // `VRPlayer.tick`'s climb tracker (before the jump tracker, as `VRPlayer.trackers`).
+        climb.idle_tick(&mut w, &settings);
+        match climb_world_pre.as_ref() {
+            Some(climb_world_pre) if climb.is_active(&w, &settings) => {
+                climb.do_process(&mut w, &settings, &room_pre, climb_world_pre);
+            }
+            _ => climb.reset(&mut w),
+        }
+
         // `VRPlayer.tick`: each tracker's idleTick, then doProcess when active, else reset.
-        // Guess: `climbTracker.isClimbeyClimbEquipped() && isGrabbingLadder()` is false (Climb
-        // Claws need a Vivecraft server too).
-        jump.idle_tick(&mut w, &settings, false);
+        let climbey_grabbing = climb.is_climbey_climb_equipped(&w) && climb.is_grabbing_ladder();
+        jump.idle_tick(&mut w, &settings, climbey_grabbing);
         if jump.is_active(&w, &settings) {
             jump.do_process(&mut w, &settings, &room_pre, &world_pre, climb);
         } else {
@@ -528,6 +925,24 @@ impl Game<'_> {
             crawl.reset(&mut w);
         }
         let screen_open = w.screen_is_open();
+        // The climb's no-gravity, again each tick it holds on (the server's attribute updates
+        // replace the player's modifiers), and the hands' view of the climb.
+        let grabbing = [climb.is_grabbing_ladder_with(0), climb.is_grabbing_ladder_with(1)];
+        let holding = grabbing[0] || grabbing[1];
+        if (holding || state.no_gravity)
+            && let Some(p) = self.player.as_mut()
+        {
+            set_player_no_gravity(p, holding);
+        }
+        state.no_gravity = holding;
+        *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (
+            ClimbState {
+                grabbing_ladder: grabbing,
+                climbey_climb: false,
+                climbey_grab_down: [false; 2],
+            },
+            state.jump.isjumping(),
+        );
 
         // `VivecraftMovementInput.tick`: shiftKeyDown = (sneakCounter > 0 || sneakOverride ||
         // keyShift.isDown()) && screen == null. The sneak key is held as a mod holds it (the

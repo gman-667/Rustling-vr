@@ -10,6 +10,7 @@
 #![cfg(target_os = "android")]
 #![allow(unsafe_code)]
 
+mod backdrop;
 mod body;
 pub mod ext;
 mod hands;
@@ -19,17 +20,30 @@ mod models;
 
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ash::vk::{self, Handle};
 use horizon_client_render::xr_bridge::{self, XrFrames};
 use openxr as xr;
 
+pub use backdrop::set_menu_backdrop;
 pub use body::{BodyMotion, body_motion};
 pub use input::{
-    Aim, Pointer, XrPad, hand_aim, head_look, pad, room_moved, room_offset, set_world_view,
-    take_pointer,
+    Aim, Pointer, XrPad, hand_aim, haptic_pulse, head_look, pad, room_moved, room_offset,
+    set_world_view, take_pointer,
 };
+
+/// A re-centre asked for ([`reset_origin`]), for the next frame.
+static RESET_ORIGIN: AtomicBool = AtomicBool::new(false);
+
+/// Re-centres the room on the head as it is now (Vivecraft's `MCVR.resetPosition`): the room's
+/// middle under it and its forward where it looks, the player's spot there (roomscale walking
+/// starts again from it), and the menu window and an open screen placed in front of it again.
+/// The game's view keeps its heading. Takes effect from the next frame.
+pub fn reset_origin() {
+    RESET_ORIGIN.store(true, Ordering::SeqCst);
+}
 
 /// How far in front of the player the window floats, and how wide it is, in metres.
 const DISTANCE: f32 = 1.6;
@@ -59,6 +73,8 @@ struct Opened {
     instance: xr::Instance,
     system: xr::SystemId,
     blend: xr::EnvironmentBlendMode,
+    /// The runtime draws cube layers: the menus' panorama backdrop (`backdrop`).
+    cube: bool,
 }
 
 fn leak_names(list: &str) -> Vec<&'static CStr> {
@@ -86,6 +102,8 @@ fn open() -> Result<Opened, String> {
     extensions.khr_android_create_instance = true;
     // The runtime's controller models (Quest 3's Touch Plus on a Quest 3), when it offers them.
     extensions.fb_render_model = available.fb_render_model;
+    // The menus' panorama around the player, where the runtime can draw a cube.
+    extensions.khr_composition_layer_cube = available.khr_composition_layer_cube;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -135,6 +153,7 @@ fn open() -> Result<Opened, String> {
         instance,
         system,
         blend,
+        cube: available.khr_composition_layer_cube,
     })
 }
 
@@ -151,6 +170,9 @@ struct Run {
     waiter: xr::FrameWaiter,
     stream: xr::FrameStream<xr::Vulkan>,
     local: xr::Space,
+    /// `local`'s kind, and where it is in that space: moved by a re-centre (`reset_origin`).
+    room_kind: xr::ReferenceSpaceType,
+    room_pose: xr::Posef,
     /// `local` is STAGE: the floor at y 0 (Vivecraft's standing room).
     standing: bool,
     /// Frames published to Vivecraft (`provider::mcvr::publish`).
@@ -179,6 +201,8 @@ struct Run {
     body: body::Body,
     /// The screen's quad where it opened, when no VR mod places the GUI (`ext`).
     default_gui: Option<ext::Quad>,
+    /// The title panorama around the player on the menus.
+    backdrop: backdrop::Backdrop,
     /// Frames shown with the window and without, for the log.
     shown: u64,
     empty: u64,
@@ -249,6 +273,8 @@ impl Bridge {
             waiter,
             stream,
             local,
+            room_kind,
+            room_pose: xr::Posef::IDENTITY,
             view,
             controls,
             running: false,
@@ -267,6 +293,7 @@ impl Bridge {
             anchor: None,
             body: body::Body::default(),
             default_gui: None,
+            backdrop: backdrop::Backdrop::new(o.cube),
             shown: 0,
             empty: 0,
             reported: std::time::Instant::now(),
@@ -487,6 +514,9 @@ impl Run {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
+        self.recentre(time);
+        // The world is up: no menus' backdrop behind it.
+        self.backdrop.hide();
         // A screen over the world goes on a quad in the room, and the right hand's ray on it is
         // the mouse: where a VR mod says (`ext`), else where it opened.
         let screen_open = !input::world_view();
@@ -728,6 +758,43 @@ impl Run {
         Ok(Some(eyes))
     }
 
+    /// A re-centre asked for (`reset_origin`): the room's space moved under the head, facing
+    /// where it looks, with the game's heading kept (`turn`) and the player's spot, the window and
+    /// the screen's quad placed again. Waits for a frame the head is tracked in.
+    fn recentre(&mut self, time: xr::Time) {
+        if !RESET_ORIGIN.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(head) = self.view.locate(&self.local, time).ok().filter(|h| {
+            h.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+        }) else {
+            return;
+        };
+        RESET_ORIGIN.store(false, Ordering::SeqCst);
+        // The head on the floor (or at the LOCAL space's height), turned about y only.
+        let yaw = math::yaw(head.pose.orientation);
+        let under = xr::Posef {
+            orientation: xr::Quaternionf { x: 0.0, y: (yaw * 0.5).sin(), z: 0.0, w: (yaw * 0.5).cos() },
+            position: xr::Vector3f { x: head.pose.position.x, y: 0.0, z: head.pose.position.z },
+        };
+        let room_pose = math::compose(self.room_pose, under);
+        match self.session.create_reference_space(self.room_kind, room_pose) {
+            Ok(local) => {
+                self.local = local;
+                self.room_pose = room_pose;
+                // The game's yaw the head faces stays: it now faces the room's -z.
+                self.turn = (self.turn - yaw.to_degrees()).rem_euclid(360.0);
+                self.anchor = None;
+                self.panel = None;
+                self.default_gui = None;
+                log::info!("Starling VR: origin reset to the head (turned {:.0} degrees)", yaw.to_degrees());
+            }
+            Err(err) => log::warn!("Starling VR: origin reset: {err}"),
+        }
+    }
+
     /// Copies the eye the game just drew into its swapchain (and, with the second, draws the
     /// controllers).
     fn record_eye(
@@ -876,6 +943,7 @@ impl Run {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
+        self.recentre(time);
         if self.panel.is_none()
             && let Ok(head) = self.view.locate(&self.local, time)
             && head.location_flags.contains(
@@ -936,6 +1004,7 @@ impl Run {
         if let Some(blit) = &self.blit {
             blit.record(device, encoder, image, target, self.controls.cursor_uv);
         }
+        self.backdrop.record(&self.session, device, encoder);
         if self.hands.is_none() && !self.hands_failed {
             match pick_format(&self.session)
                 .and_then(|(raw, format)| hands::Hands::new(&self.session, device, raw, format))
@@ -972,10 +1041,19 @@ impl Run {
             return self.stream.end(time, blend, &[]);
         };
         window.swapchain.release_image()?;
+        self.backdrop.release()?;
         self.shown += 1;
         let Some(pose) = self.panel else {
             return self.stream.end(time, blend, &[]);
         };
+        // The panorama behind the window, while the menus show.
+        let backdrop = self.backdrop.layer(&self.local);
+        let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = backdrop
+            .as_ref()
+            // SAFETY: `backdrop` and its space and swapchain outlive the frame's end below.
+            .map(|cube| unsafe { backdrop::as_layer(cube) })
+            .into_iter()
+            .collect();
         let rect = xr::Rect2Di {
             offset: xr::Offset2Di { x: 0, y: 0 },
             extent: xr::Extent2Di {
@@ -1001,15 +1079,17 @@ impl Run {
             Some(hands) => hands.release()?,
             None => false,
         };
+        layers.push(&layer);
         let Some(hands) = self.hands.as_ref().filter(|_| drawn) else {
-            return self.stream.end(time, blend, &[&layer]);
+            return self.stream.end(time, blend, &layers);
         };
         let views = hands.views();
         let controllers = xr::CompositionLayerProjection::new()
             .space(&self.local)
             .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
             .views(&views);
-        self.stream.end(time, blend, &[&layer, &controllers])
+        layers.push(&controllers);
+        self.stream.end(time, blend, &layers)
     }
 
     /// The window's swapchain, made again when the game's picture changes size.
@@ -1078,12 +1158,24 @@ fn wrap(
     height: u32,
     index: usize,
 ) -> wgpu::Texture {
+    wrap_layers(device, raw, format, width, height, 1, &format!("xr window {index}"))
+}
+
+/// A swapchain image of `layers` (a cube's six faces) as a wgpu texture, as [`wrap`].
+fn wrap_layers(
+    device: &wgpu::Device,
+    raw: u64,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    label: &str,
+) -> wgpu::Texture {
     let size = wgpu::Extent3d {
         width,
         height,
-        depth_or_array_layers: 1,
+        depth_or_array_layers: layers,
     };
-    let label = format!("xr window {index}");
     // SAFETY: the runtime's image of this session, made on this device with these properties
     // (COLOR_ATTACHMENT | SAMPLED), and in COLOR_ATTACHMENT_OPTIMAL as OpenXR hands them over.
     unsafe {
@@ -1094,7 +1186,7 @@ fn wrap(
             hal.texture_from_raw(
                 vk::Image::from_raw(raw),
                 &wgpu::hal::TextureDescriptor {
-                    label: Some(&label),
+                    label: Some(label),
                     size,
                     mip_level_count: 1,
                     sample_count: 1,
@@ -1111,7 +1203,7 @@ fn wrap(
         device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
             texture,
             &wgpu::TextureDescriptor {
-                label: Some(&label),
+                label: Some(label),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,

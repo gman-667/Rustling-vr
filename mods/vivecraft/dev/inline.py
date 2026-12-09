@@ -30,6 +30,12 @@ AFTER = {
              "        self.vivecraft_trackers_tick();\n"),
     "register": ("crates/horizon-client/src/game/interface/player_hooks.rs", "pub(crate) fn register() {\n",
                  "    crate::game::fnr_vivecraft_xr::register();\n"),
+    "arc": ("crates/horizon-client/src/game.rs",
+            "            &mut world_geometry,\n            &mut entities,\n        );\n",
+            "        self.draw_vivecraft_teleport_arc(&mut world_geometry, title);\n"),
+    # RETURN, written as a return at the top: the same look.
+    "look": ("crates/horizon-client/src/game.rs", "    fn interaction_rotation(&self) -> (f32, f32) {\n",
+             "        if let Some(look) = self.vivecraft_bow_look() {\n            return look;\n        }\n"),
 }
 
 

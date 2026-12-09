@@ -50,6 +50,14 @@ impl Game<'_> {
         self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
     }
     fn remote_start_attack_inner(&mut self) -> bool {
+        #[cfg(feature = "xr")]
+        log::info!(
+            "Starling VR: attack pressed: miss {} busy {} pick {:?} entity {}",
+            self.clicks.miss_time,
+            self.hands_busy(),
+            self.pick().map(|h| h.pos),
+            self.entity_targeted(),
+        );
         if self.clicks.miss_time > 0 || self.hands_busy() {
             return false;
         }
@@ -167,6 +175,25 @@ impl Game<'_> {
         self.with_interaction_swing_scope(Game::remote_start_attack_inner)
     }
     fn remote_continue_attack_inner(&mut self, down: bool) {
+        // Starling VR: a held attack traced twice a second (block breaking on the headset).
+        #[cfg(feature = "xr")]
+        if down {
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
+                *last = Some(std::time::Instant::now());
+                let pick = self.pick();
+                log::info!(
+                    "Starling VR: attack held: miss {} using {} entity {} pick {:?} restricted {:?} mining {}",
+                    self.clicks.miss_time,
+                    self.using.is_some(),
+                    self.entity_targeted(),
+                    pick.as_ref().map(|h| h.pos),
+                    pick.as_ref().map(|h| self.remote_break_restricted(h.pos)),
+                    self.mining.is_some(),
+                );
+            }
+        }
         if !down {
             self.clicks.miss_time = 0;
         }

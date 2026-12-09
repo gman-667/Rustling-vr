@@ -106,3 +106,22 @@ pub fn hit(aim: Posef, panel: Posef, size: [f32; 2]) -> Option<([f32; 2], f32)> 
     let uv = [x / size[0] + 0.5, 0.5 - y / size[1]];
     (uv.iter().all(|c| (0.0..=1.0).contains(c))).then_some((uv, t))
 }
+
+/// The pose `b`, given in `a`'s own frame, in the frame `a` is in.
+pub fn compose(a: Posef, b: Posef) -> Posef {
+    Posef {
+        orientation: multiply(a.orientation, b.orientation),
+        position: transform(a, b.position),
+    }
+}
+
+/// How far `q` turns its forward (-z) about the vertical, in radians, counter-clockwise seen from
+/// above: 0 facing -z. 0 looking straight up or down.
+pub fn yaw(q: Quaternionf) -> f32 {
+    let forward = rotate(q, v(0.0, 0.0, -1.0));
+    if forward.x * forward.x + forward.z * forward.z < 1e-6 {
+        0.0
+    } else {
+        (-forward.x).atan2(-forward.z)
+    }
+}

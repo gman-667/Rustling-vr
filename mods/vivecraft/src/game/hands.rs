@@ -9,7 +9,7 @@
 //! The game acts through its crosshair (`pick`, `mob_hit`): an action a tracker aims at a block
 //! or a mob of its own runs the game's own remote attack and use with the tick's hit result
 //! (`tick_hit`, `tick_mob`) set to that target, so prediction, mod hooks and packets stay the
-//! game's. Haptics: there is no output for them yet (TODO), every pulse is dropped.
+//! game's. Haptic pulses go to the controllers (`vivecraft_haptic_pulse`).
 use super::*;
 
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -27,7 +27,7 @@ use mod_vivecraft::gameplay::trackers::interact_tracker::{
     InteractionHand, Triggerer, VRData, VRFirstPersonArmSwing,
 };
 use mod_vivecraft::gameplay::trackers::swing_tracker::{
-    ClimbState, ItemKind, SwingBlock, SwingEntity, SwingGame, SwingTracker, Vec3History,
+    ItemKind, SwingBlock, SwingEntity, SwingGame, SwingTracker, Vec3History,
 };
 use mod_vivecraft::provider::mcvr;
 use mod_vivecraft::settings::VRSettings;
@@ -87,11 +87,27 @@ pub(in crate::game) fn vivecraft_interact_owns(c: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Where a notched arrow flies, in the world (`VRPlayer`'s aim override with
+/// Where a notched arrow flies, in the world (`VRPlayer.getRightClickLookOverride` with
 /// `bowTracker.getAimVector()`): the look the server should hear when the bow is let go.
-#[allow(dead_code)] // For the look override (`VRPlayer.doPermanantLookOverride`), not wired yet.
 pub(in crate::game) fn vivecraft_bow_aim() -> Option<[f64; 3]> {
     *BOW_AIM.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Game<'_> {
+    /// `NetworkHelper.overrideLook(player, getRightClickLookOverride(...))`, which Vivecraft
+    /// sends as the bow is let go (`PlayerControllerOF.releaseUsingItem`): the bow's aim as
+    /// the look the game tells the server (`interaction_rotation`, the `look` mixin), the yaw
+    /// turned the short way from the player's as `interaction_rotation` turns it. None while
+    /// no arrow is notched.
+    pub(in crate::game) fn vivecraft_bow_look(&self) -> Option<(f32, f32)> {
+        let [x, y, z] = vivecraft_bow_aim()?;
+        let length = (x * x + y * y + z * z).sqrt();
+        let yaw = (-x).atan2(z).to_degrees() as f32;
+        let pitch = (-y / length).clamp(-1.0, 1.0).asin().to_degrees() as f32;
+        let turn = (yaw - self.yaw).rem_euclid(360.0);
+        let turn = if turn > 180.0 { turn - 360.0 } else { turn };
+        Some((self.yaw + turn, pitch))
+    }
 }
 
 /// `swingTracker.disableSwing = ticks` (`TeleportTracker` 3, `VehicleTracker` 10).
@@ -313,12 +329,12 @@ impl Game<'_> {
             hands.eating.reset();
         }
 
-        // SwingTracker. Guess: the climb and jump trackers are not here, so no ladder is
-        // grabbed and the player never counts as jumping.
-        if hands.swing.is_active(&g, &settings, false) {
+        // SwingTracker, with the climb and jump trackers' state (`body.rs` ran them this tick).
+        let (climb, jumping) = super::fnr_vivecraft_body::vivecraft_climb_state();
+        if hands.swing.is_active(&g, &settings, jumping) {
             hands
                 .swing
-                .do_process(&mut g, &settings, &world, &room, &ClimbState::default());
+                .do_process(&mut g, &settings, &world, &room, &climb);
         }
 
         // MCVR.processHotbar (each frame in Vivecraft, while the HUD is up and not on the
@@ -365,7 +381,13 @@ impl Game<'_> {
             .get_aim_vector()
             .filter(|a| hands.bow.is_notched() && a.length_squared() > 0.0)
             .map(|a| to_f64(-a));
-        *BOW_AIM.lock().unwrap_or_else(PoisonError::into_inner) = aim;
+        // Guess: Vivecraft lets the bow go at once, its look sent just before; the game lets it
+        // go on its next tick, after this tick's move. The aim stays while the use goes on, so
+        // the move the release follows still carries it.
+        let mut bow_aim = BOW_AIM.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = bow_aim.filter(|_| self.using.is_some());
+        *bow_aim = aim.or(kept);
+        drop(bow_aim);
 
         // `Minecraft.handleKeybinds`' patch: a use goes on, the use key up, while the bow
         // draws or the food is eaten. Guess: only while drawing (Vivecraft: while a bow is held
@@ -767,8 +789,8 @@ impl SwingGame for VrGame<'_, '_> {
     fn block_dust(&mut self, _at: V3, _count: i32, _pos: IVec3, _scale: f32, _velscale: f32) {
         // No-op, as in Vivecraft 1.18 (its particles are never added).
     }
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _duration: i32) {
-        // TODO: haptics.
+    fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);
     }
     fn millis(&self) -> i64 {
         self.now
@@ -810,8 +832,8 @@ impl InteractGame for VrGame<'_, '_> {
             *e = enabled;
         }
     }
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _duration: i32) {
-        // TODO: haptics.
+    fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);
     }
     fn get_entity_hit_result(
         &self,
@@ -962,8 +984,8 @@ impl EatingGame for VrGame<'_, '_> {
         };
         (self.game.use_duration(stack) - ticks as i32).max(0)
     }
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _duration: i32) {
-        // TODO: haptics.
+    fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);
     }
     fn millis(&self) -> i64 {
         self.now
@@ -1025,8 +1047,8 @@ impl BowGame for VrGame<'_, '_> {
     fn send_draw(&mut self, _draw: f32) {
         // No-op: no Vivecraft server channel; the server times the draw itself.
     }
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _duration: i32) {
-        // TODO: haptics.
+    fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);
     }
     fn millis(&self) -> i64 {
         self.now
@@ -1047,8 +1069,8 @@ impl BackpackGame for VrGame<'_, '_> {
         VrGame::is_sleeping(self)
     }
     fn is_grabbing_ladder(&self) -> bool {
-        // Guess: the climb tracker is not here; no ladder is grabbed.
-        false
+        let (climb, _) = super::fnr_vivecraft_body::vivecraft_climb_state();
+        climb.grabbing_ladder[0] || climb.grabbing_ladder[1]
     }
     fn main_hand_is_claws(&self) -> bool {
         false
@@ -1067,7 +1089,7 @@ impl BackpackGame for VrGame<'_, '_> {
     fn swap_item_with_offhand(&mut self) {
         self.game.remote_swap_pressed();
     }
-    fn trigger_haptic_pulse(&mut self, _controller: usize, _duration: i32) {
-        // TODO: haptics.
+    fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
+        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);
     }
 }

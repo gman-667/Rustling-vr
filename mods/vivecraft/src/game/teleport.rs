@@ -8,15 +8,17 @@
 //! `isFreeMoveCurrent`) and `LocalPlayer.movementTeleportTimer` live in statics here, as the
 //! game keeps no Vivecraft fields of its own.
 //!
-//! Left for later: drawing the arc (`GameRenderer.renderTeleportArc`); `vivecraft_teleport_arc`
-//! hands its points over for that.
+//! The arc is drawn in the world as Vivecraft's `GameRenderer.renderTeleportArc` draws it (the
+//! scrolling segmented beam, its colour saying whether it can land, and the destination's three
+//! squares), through the world's own quads (`draw_vivecraft_teleport_arc`), for both eyes.
 use super::*;
 
 use glam::IVec3;
 use horizon_core::geometry::{Axis, VoxelShape, traverse_blocks};
 use horizon_world::collision_context::EntityContextKind;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use mod_vivecraft::gameplay::trackers::teleport_tracker::{
     self as tracker, Aabb as VrAabb, BlockHit as VrBlockHit, Direction as VrDirection,
     TeleportTracker, TeleportWorld, VRData,
@@ -57,10 +59,13 @@ static SWING_DISABLE: AtomicI32 = AtomicI32::new(0);
 /// The arc as the last tick left it, for the renderer (`renderTeleportArc`).
 static ARC: Mutex<Option<VivecraftTeleportArc>> = Mutex::new(None);
 
+/// `teleportTracker.lastTeleportArcDisplayOffset` (an `f64`'s bits): where the beam's segments
+/// stopped scrolling, kept while it can't land.
+static ARC_DISPLAY_OFFSET: AtomicU64 = AtomicU64::new(0);
+
 /// The teleport arc to draw: Vivecraft draws it while `isAiming()`, `movementTeleportArcSteps
 /// > 1` and the style shows a beam.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code, reason = "read once the arc is drawn")]
 pub(in crate::game) struct VivecraftTeleportArc {
     /// `movementTeleportArc[0..movementTeleportArcSteps]`, in the world: from the controller
     /// to where it lands (or where the teleport energy ran out).
@@ -71,14 +76,22 @@ pub(in crate::game) struct VivecraftTeleportArc {
     /// `movementTeleportProgress` (0 to 1), for `beamGrow`.
     pub progress: f64,
     /// `getTeleportEnergy()` and `movementTeleportDistance`, for the energy bar.
+    #[allow(dead_code, reason = "for the energy bar on the hand, not drawn yet")]
     pub energy: f32,
+    #[allow(dead_code, reason = "for the energy bar on the hand, not drawn yet")]
     pub distance: f64,
     /// `vrMovementStyle.showBeam`.
     pub show_beam: bool,
+    /// `vrMovementStyle.beamGrow`, `beamHalfWidth` and `textureScrollSpeed`.
+    pub beam_grow: bool,
+    pub beam_half_width: f32,
+    pub texture_scroll_speed: f32,
+    /// `NetworkHelper.isLimitedSurvivalTeleport() && !player.getAbilities().mayfly`: the beam
+    /// takes `tpLimitedColor` rather than `tpUnlimitedColor`.
+    pub limited: bool,
 }
 
 /// The arc this tick, while it aims.
-#[allow(dead_code, reason = "read once the arc is drawn")]
 pub(in crate::game) fn vivecraft_teleport_arc() -> Option<VivecraftTeleportArc> {
     ARC.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
@@ -330,6 +343,7 @@ impl Game<'_> {
         // `player.input.forwardImpulse` and `leftImpulse` (the move vector is [left, forward]).
         // Guess: the last tick's move vector, as the trackers run before this tick's input.
         let [left, forward] = player.move_vector;
+        let may_fly = player.may_fly;
 
         // VRPlayer.updateFreeMove (Minecraft.tick, before the level ticks the player).
         if state.tracker.is_aiming() {
@@ -413,6 +427,12 @@ impl Game<'_> {
                 energy: t.get_teleport_energy(),
                 distance: t.movement_teleport_distance,
                 show_beam: t.vr_movement_style.show_beam,
+                beam_grow: t.vr_movement_style.beam_grow,
+                beam_half_width: t.vr_movement_style.beam_half_width,
+                texture_scroll_speed: t.vr_movement_style.texture_scroll_speed,
+                // Guess: as the tracker, `isLimitedSurvivalTeleport` is the setting (no server
+                // overrides it).
+                limited: settings.vr_limited_survival_teleport && !may_fly,
             }
         });
         *ARC.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = arc;
@@ -612,5 +632,202 @@ impl TeleportWorld for TeleportGame<'_, '_> {
             self.game.teleport_block_name(pos),
             "minecraft:soul_sand" | "minecraft:honey_block"
         )
+    }
+}
+
+/// `GameRenderer.tpUnlimitedColor` and `tpLimitedColor`: Java bytes, as `BufferBuilder.color`
+/// takes them (-83 is 173).
+const TP_UNLIMITED_COLOR: [i32; 3] = [-83, -40, -26];
+const TP_LIMITED_COLOR: [i32; 3] = [-51, -87, -51];
+/// The beam's colour when it can't land (`new Vec3i(83, 75, 83)`, alpha `(byte) -128`).
+const TP_INVALID_COLOR: [i32; 3] = [83, 75, 83];
+
+/// `vrRenderer.getCurrentTimeSecs()`: `System.nanoTime()` in seconds. Guess: seconds since the
+/// first call, as only its fraction moves the beam's segments.
+fn current_time_secs() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// ARGB from Java's `color(r, g, b, a)` ints, each taken as a byte.
+fn argb([r, g, b]: [i32; 3], a: i32) -> u32 {
+    let byte = |c: i32| (c & 255) as u32;
+    byte(a) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b)
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    // `Vec3.normalize`: zero under 1e-4.
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l < 1.0e-4 {
+        [0.0; 3]
+    } else {
+        v.map(|c| c / l)
+    }
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    v.map(|c| c * s)
+}
+
+impl VivecraftTeleportArc {
+    /// `teleportTracker.getInterpolatedArcPosition(progress)` over the arc's points.
+    fn interpolated(&self, progress: f32) -> [f64; 3] {
+        let arc = &self.points;
+        let steps = arc.len();
+        if steps == 1 || progress <= 0.0 {
+            return arc[0];
+        }
+        if progress >= 1.0 {
+            return arc[steps - 1];
+        }
+        let f = progress * (steps - 1) as f32;
+        let i = f.floor() as usize;
+        let f1 = f64::from(f - i as f32);
+        std::array::from_fn(|c| arc[i][c] + (arc[i + 1][c] - arc[i][c]) * f1)
+    }
+}
+
+/// `GameRenderer.renderBox`: a box from `start` to `end`, `min_x..max_x` across and
+/// `min_y..max_y` up from the line (`up` squared to it), its six faces in Vivecraft's order.
+fn render_box(
+    quads: &mut Vec<mod_api::WorldQuad>,
+    start: [f64; 3],
+    end: [f64; 3],
+    [min_x, max_x, min_y, max_y]: [f32; 4],
+    up: [f64; 3],
+    color: u32,
+) {
+    let dir = normalize([start[0] - end[0], start[1] - end[1], start[2] - end[2]]);
+    let side = cross(dir, up);
+    let up = cross(side, dir);
+    let side_min = scale(side, f64::from(min_x));
+    let side_max = scale(side, f64::from(max_x));
+    let up_min = scale(up, f64::from(min_y));
+    let up_max = scale(up, f64::from(max_y));
+    let v34 = add(start, add(side_max, up_min));
+    let v35 = add(start, add(side_max, up_max));
+    let v36 = add(start, add(side_min, up_min));
+    let v37 = add(start, add(side_min, up_max));
+    let v38 = add(end, add(side_max, up_min));
+    let v39 = add(end, add(side_max, up_max));
+    let v310 = add(end, add(side_min, up_min));
+    let v311 = add(end, add(side_min, up_max));
+    for corners in [
+        [v34, v36, v37, v35],
+        [v310, v38, v39, v311],
+        [v38, v34, v35, v39],
+        [v36, v310, v311, v37],
+        [v37, v311, v39, v35],
+        [v310, v36, v34, v38],
+    ] {
+        quads.push(mod_api::WorldQuad::new(
+            corners,
+            color,
+            mod_api::WorldDepth::Tested,
+        ));
+    }
+}
+
+/// `GameRenderer.renderFlatQuad(pos, width, height, 0, r, g, b, a)`: a level square of
+/// `width` by `height` centred on `pos` (yaw 0).
+fn render_flat_quad(
+    quads: &mut Vec<mod_api::WorldQuad>,
+    pos: [f64; 3],
+    width: f32,
+    height: f32,
+    color: u32,
+) {
+    let (w, h) = (f64::from(width / 2.0), f64::from(height / 2.0));
+    let corners =
+        [[-w, h], [-w, -h], [w, -h], [w, h]].map(|[x, z]| [pos[0] + x, pos[1], pos[2] + z]);
+    quads.push(mod_api::WorldQuad::new(
+        corners,
+        color,
+        mod_api::WorldDepth::Tested,
+    ));
+}
+
+impl Game<'_> {
+    /// `GameRenderer.renderTeleportArc`, at the end of the world (after the entities, as
+    /// `renderVRFabulous`/`renderVrFast` call it with the depth test on): the beam, in
+    /// segments of 40% of a step that scroll along it while it can land, light blue (pink
+    /// with limited teleport) or grey and half seen-through when it can't; and once the arc
+    /// has grown to the end, three squares on the destination. Nothing on a title view.
+    pub(in crate::game) fn draw_vivecraft_teleport_arc(
+        &self,
+        draw: &mut horizon_client::world_geometry::WorldGeometry,
+        title: bool,
+    ) {
+        if title || self.player.is_none() {
+            return;
+        }
+        let Some(arc) = vivecraft_teleport_arc() else {
+            return;
+        };
+        if !arc.show_beam || arc.points.len() < 2 {
+            return;
+        }
+        let valid = arc.destination.is_some();
+        let (color, alpha) = if !valid {
+            (TP_INVALID_COLOR, -128)
+        } else if arc.limited {
+            (TP_LIMITED_COLOR, -1)
+        } else {
+            (TP_UNLIMITED_COLOR, -1)
+        };
+        let d0 = if valid {
+            let d0 = current_time_secs() * f64::from(arc.texture_scroll_speed) * 0.6;
+            ARC_DISPLAY_OFFSET.store(d0.to_bits(), Ordering::Relaxed);
+            d0
+        } else {
+            f64::from_bits(ARC_DISPLAY_OFFSET.load(Ordering::Relaxed))
+        };
+        let f = arc.beam_half_width * 0.15;
+        let mut i = arc.points.len() as i32 - 1;
+        if arc.beam_grow {
+            i = (f64::from(i) * arc.progress) as i32;
+        }
+        let mut quads = Vec::with_capacity(i.max(0) as usize * 6 + 3);
+        let beam = argb(color, alpha);
+        let d1 = 1.0 / f64::from(i);
+        for j in 0..i {
+            let mut d2 = f64::from(j) / f64::from(i) + d0 * d1;
+            let k = d2.floor();
+            d2 -= f64::from(k as f32);
+            let start = arc.interpolated((d2 - d1 * f64::from(0.4f32)) as f32);
+            let end = arc.interpolated(d2 as f32);
+            let f2 = d2 as f32 * 2.0;
+            render_box(
+                &mut quads,
+                start,
+                end,
+                [-f, f, (-1.0 + f2) * f, (1.0 + f2) * f],
+                [0.0, 1.0, 0.0],
+                beam,
+            );
+        }
+        if let Some(dest) = arc.destination.filter(|_| arc.progress >= 1.0) {
+            // `vec34.add(d4, d5, d3)` with side 1: each square 0.01 above the last.
+            let squares = [(0.6f32, 1.03), (0.4, 1.04), (0.2, 1.05)];
+            for (n, (size, tint)) in squares.into_iter().enumerate() {
+                let tinted = color.map(|c| (f64::from(c) * tint) as i32);
+                let at = [dest[0], dest[1] + 0.01 * (n + 1) as f64, dest[2]];
+                render_flat_quad(&mut quads, at, size, size, argb(tinted, 64));
+            }
+        }
+        // A batch over the view's room is dropped whole, as the world's other mod geometry.
+        let _ = draw.quads(&quads);
     }
 }
