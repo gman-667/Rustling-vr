@@ -56,6 +56,8 @@ impl Game<'_> {
         if mode != InputMode::Pad {
             self.pad.in_use = false;
         }
+        #[cfg(feature = "xr")]
+        log::info!("Starling VR: input mode {:?} -> {mode:?}", self.input_mode);
         self.input_mode = mode;
     }
 

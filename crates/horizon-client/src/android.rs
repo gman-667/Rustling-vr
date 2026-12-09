@@ -1720,10 +1720,12 @@ pub fn vr_touches() -> Vec<winit::event::Touch> {
                     }
                 }
                 horizon_xr::Pointer::Left(true) if !finger.0 => {
+                    log::info!("Starling VR: laser touch down at {:?}", finger.1);
                     finger.0 = true;
                     touches.push(touch(TouchPhase::Started, finger.1));
                 }
                 horizon_xr::Pointer::Left(false) if finger.0 => {
+                    log::info!("Starling VR: laser touch up");
                     finger.0 = false;
                     touches.push(touch(TouchPhase::Ended, finger.1));
                 }

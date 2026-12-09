@@ -376,7 +376,9 @@ impl Controls {
                 }
                 on_window = Some(at);
             }
-        } else if !world && let Some(aim) = hands[self.pointing] {
+        } else if !world && let Some(aim) = hands[1] {
+            // QuestCraft points with the main (right) hand only.
+            self.pointing = 1;
             self.scene.laser = Some((self.pointing, 3.0, false));
             if let Some(panel) = panel
                 && let Some((uv, distance)) = math::hit(aim, panel, size)
@@ -398,10 +400,11 @@ impl Controls {
             }
         }
         // Its trigger and grip click on the window; let go anywhere.
-        let (left_click, right_click, middle_click) = if screen_gui {
-            (self.triggers[1], a, self.squeezes[1])
+        // QuestCraft's GUI clicks: right trigger, A, right grip.
+        let (left_click, right_click, middle_click) = if world {
+            (false, false, false)
         } else {
-            (!world && self.triggers[self.pointing], !world && self.squeezes[self.pointing], false)
+            (self.triggers[1], a, self.squeezes[1])
         };
         if left_click != self.left_down && (!left_click || on_window.is_some()) {
             self.left_down = left_click;
@@ -417,7 +420,7 @@ impl Controls {
         }
         // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`): a line as it
         // tips, then one every 150 ms while it stays tipped.
-        let notch = if !screen_gui {
+        let notch = if world {
             0
         } else if stick[1][1] > 0.6 {
             1
@@ -435,18 +438,8 @@ impl Controls {
             self.wheel = (notch, Some(now));
             events.push(Pointer::Wheel(f32::from(notch)));
         }
-        // The pad: what the pointer took is not the pad's too.
-        let pointer_hand = (!world).then_some(self.pointing);
-        // Vivecraft's GUI took A, the right grip and the right stick too.
-        let (a, stick_right) = if screen_gui { (false, [0.0, 0.0]) } else { (a, stick[1]) };
-        let trigger_value = |hand: usize| {
-            if pointer_hand == Some(hand) {
-                0.0
-            } else {
-                trigger[hand]
-            }
-        };
-        let grip = |hand: usize| pointer_hand != Some(hand) && self.squeezes[hand];
+        // The pad: the in-game layout only (the menus are the pointer's).
+        let grip = |hand: usize| self.squeezes[hand];
         let (axes, buttons) = if world {
             // Vivecraft's in-game layout on Touch controllers (oculus_defaults.json), as the
             // game's pad buttons that do the same: right trigger attacks, A uses, the grips
@@ -472,27 +465,17 @@ impl Controls {
             ];
             (axes, buttons)
         } else {
-            let axes = Axes {
-                x: stick[0][0],
-                y: -stick[0][1],
-                z: stick_right[0],
-                rz: -stick_right[1],
-                ltrigger: trigger_value(0),
-                rtrigger: trigger_value(1),
-                ..Axes::default()
-            };
+            // QuestCraft's GUI layout (its XRBinding, Touch controllers): the right trigger
+            // clicks, A right-clicks, the right grip middle-clicks and the right stick scrolls,
+            // all on the pointer; Y (or the menu button) goes back and X (the inventory key)
+            // closes an inventory over the world. Nothing else reaches the game's pad: a
+            // stick, a grip or the left trigger there took the menu's pointer away from the
+            // laser.
             let buttons = vec![
-                (Button::South, a),
-                (Button::East, b),
-                (Button::West, x),
-                // Y is Vivecraft's menu button: it closes a screen as it opens the pause menu.
                 (Button::Start, y || menu),
-                (Button::LeftBumper, grip(0)),
-                (Button::RightBumper, grip(1)),
-                (Button::LeftStick, clicks[0]),
-                (Button::RightStick, clicks[1]),
+                (Button::East, x && screen_gui),
             ];
-            (axes, buttons)
+            (Axes::default(), buttons)
         };
         // Every button the other layout uses is reported too, so a switch leaves none held.
         let mut buttons = buttons;
@@ -513,13 +496,25 @@ impl Controls {
             }
         }
         shared.pad = Some(XrPad { buttons, axes });
-        if !events.is_empty() && self.sent < 20 {
-            log::info!("Starling VR: pointer {events:?}");
+        // Every press and release is logged (the menus' clicks are traced from them); the moves
+        // only at first.
+        let buttons_changed = events.iter().any(|e| !matches!(e, Pointer::Moved(..)));
+        if !events.is_empty() && (self.sent < 20 || buttons_changed) {
+            log::info!(
+                "Starling VR: pointer {events:?} (world {world}, screen quad {screen_gui}, on window {})",
+                on_window.is_some()
+            );
         }
         self.sent += events.len() as u64;
-        if shared.pointer.len() + events.len() <= POINTER_QUEUE {
-            shared.pointer.append(&mut events);
+        // A game not reading the pointer: the oldest moves go first, never a press or a
+        // release (a lost release leaves the button held in the game's menus).
+        while shared.pointer.len() + events.len() > POINTER_QUEUE {
+            let Some(i) = shared.pointer.iter().position(|e| matches!(e, Pointer::Moved(..))) else {
+                break;
+            };
+            shared.pointer.remove(i);
         }
+        shared.pointer.append(&mut events);
         Ok(())
     }
 }
