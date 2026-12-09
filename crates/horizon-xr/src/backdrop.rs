@@ -205,9 +205,12 @@ pub(crate) unsafe fn as_layer<'a>(
     unsafe { &*std::ptr::from_ref(layer).cast::<xr::CompositionLayerBase<'a, xr::Vulkan>>() }
 }
 
+// (`Future::poll` for the error scope above.)
+use std::future::Future as _;
+
 const FILL: &str = r"
 @group(0) @binding(0) var faces: texture_2d_array<f32>;
-@group(0) @binding(1) var smooth: sampler;
+@group(0) @binding(1) var face_sampler: sampler;
 
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -227,7 +230,7 @@ fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) face: u32) -> Out 
 
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(textureSampleLevel(faces, smooth, in.uv, in.face, 0.0).rgb, 1.0);
+    return vec4<f32>(textureSampleLevel(faces, face_sampler, in.uv, in.face, 0.0).rgb, 1.0);
 }
 ";
 
@@ -314,6 +317,9 @@ fn fill(
         source.as_image_copy(),
         extent,
     );
+    // A bad shader or pipeline is only a missing backdrop, never a crash: wgpu panics on
+    // uncaptured errors, so they are caught here, before anything uses them.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("xr backdrop"),
         entries: &[
@@ -393,6 +399,19 @@ fn fill(
         multiview_mask: None,
         cache: None,
     });
+    let mut popped = std::pin::pin!(scope.pop());
+    let caught = match popped
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(caught) => caught,
+        // Native wgpu answers at once; a scope still open is taken as fine.
+        std::task::Poll::Pending => None,
+    };
+    if let Some(err) = caught {
+        log::warn!("Starling VR: menu backdrop pipeline refused: {err}");
+        return Err(xr::sys::Result::ERROR_VALIDATION_FAILURE);
+    }
     for face in 0..6 {
         let view = target.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2),
