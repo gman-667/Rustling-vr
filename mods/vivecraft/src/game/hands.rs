@@ -775,8 +775,8 @@ impl SwingGame for VrGame<'_, '_> {
         // Guess: `isDestroying` is the game's running break.
         self.game.mining.is_some()
     }
-    fn set_block_hit_delay(&mut self, _delay: i32) {
-        // No-op: the remote break's `destroyDelay` is private to the network code.
+    fn set_block_hit_delay(&mut self, delay: i32) {
+        self.game.remote_set_destroy_delay(delay);
     }
     fn set_block_noise(&mut self, _value: f32) {
         // No-op: the game keeps no dig sound timer to reset.

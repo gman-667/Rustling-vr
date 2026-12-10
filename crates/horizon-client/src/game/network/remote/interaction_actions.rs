@@ -183,14 +183,19 @@ impl Game<'_> {
             if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
                 *last = Some(std::time::Instant::now());
                 let pick = self.pick();
+                let per_tick = pick.as_ref().map(|h| h.pos).map(|p| self.destroy_progress(p));
                 log::info!(
-                    "Starling VR: attack held: miss {} using {} entity {} pick {:?} restricted {:?} mining {}",
+                    "Starling VR: attack held: miss {} using {} entity {} pick {:?} restricted {:?} mining {} per tick {:?} destroying {:?} delay {:?} on ground {}",
                     self.clicks.miss_time,
                     self.using.is_some(),
                     self.entity_targeted(),
                     pick.as_ref().map(|h| h.pos),
                     pick.as_ref().map(|h| self.remote_break_restricted(h.pos)),
                     self.mining.is_some(),
+                    per_tick,
+                    self.remote.as_ref().and_then(|r| r.destroying.map(|(p, _, d)| (p, d))),
+                    self.remote.as_ref().map(|r| r.destroy_delay),
+                    self.player.as_ref().is_none_or(|p| p.ground.on_ground),
                 );
             }
         }

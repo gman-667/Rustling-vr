@@ -248,8 +248,6 @@ pub(crate) struct Controls {
     left_down: bool,
     right_down: bool,
     middle_down: bool,
-    /// The right stick's wheel: the notch it is on, and when it last scrolled.
-    wheel: (i8, Option<std::time::Instant>),
     triggers: [bool; 2],
     squeezes: [bool; 2],
 }
@@ -334,7 +332,6 @@ impl Controls {
             left_down: false,
             right_down: false,
             middle_down: false,
-            wheel: (0, None),
             triggers: [false; 2],
             squeezes: [false; 2],
         })
@@ -460,7 +457,9 @@ impl Controls {
         // The buttons, for a VR mod (`ext`; Vivecraft's bindings read them).
         crate::ext::with(|e| {
             e.buttons(&crate::ext::Buttons {
-                trigger: [self.triggers[1], self.triggers[0]],
+                // A menu trigger is a pointer click only. Don't expose it through the
+                // controller/mod input bridge, where Minecraft can treat it as a pad button.
+                trigger: [self.triggers[1] && world, self.triggers[0] && world],
                 grip: [self.squeezes[1], self.squeezes[0]],
                 primary: [a, x],
                 secondary: [b, y],
@@ -528,26 +527,6 @@ impl Controls {
             self.middle_down = middle_click;
             events.push(Pointer::Middle(middle_click));
         }
-        // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`): a line as it
-        // tips, then one every 150 ms while it stays tipped.
-        let notch = if world {
-            0
-        } else if stick[1][1] > 0.6 {
-            1
-        } else if stick[1][1] < -0.6 {
-            -1
-        } else {
-            0
-        };
-        let now = std::time::Instant::now();
-        if notch == 0 {
-            self.wheel = (0, None);
-        } else if notch != self.wheel.0
-            || self.wheel.1.is_some_and(|t| now.duration_since(t).as_millis() >= 150)
-        {
-            self.wheel = (notch, Some(now));
-            events.push(Pointer::Wheel(f32::from(notch)));
-        }
         // The pad: the in-game layout only (the menus are the pointer's).
         let grip = |hand: usize| self.squeezes[hand];
         let (axes, buttons) = if world {
@@ -575,16 +554,9 @@ impl Controls {
             ];
             (axes, buttons)
         } else {
-            // QuestCraft's GUI layout (its XRBinding, Touch controllers): the right trigger
-            // clicks, A right-clicks, the right grip middle-clicks and the right stick scrolls,
-            // all on the pointer; Y (or the menu button) goes back and X (the inventory key)
-            // closes an inventory over the world. Nothing else reaches the game's pad: a
-            // stick, a grip or the left trigger there took the menu's pointer away from the
-            // laser.
-            let buttons = vec![
-                (Button::Start, y || menu),
-                (Button::East, x && screen_gui),
-            ];
+            // Menus are controlled only by the laser and the right trigger's pointer click.
+            // Don't also send either stick, buttons or grips through gamepad navigation.
+            let buttons = Vec::new();
             (Axes::default(), buttons)
         };
         // Every button the other layout uses is reported too, so a switch leaves none held.

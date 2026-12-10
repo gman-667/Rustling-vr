@@ -8742,6 +8742,13 @@ impl Game<'_> {
         true
     }
 
+    /// Lets a VR hand tracker clear the client-side delay between block hits.
+    pub(in crate::game) fn remote_set_destroy_delay(&mut self, delay: i32) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.destroy_delay = delay.max(0) as u32;
+        }
+    }
+
     /// MultiPlayerGameMode.startDestroyBlock / continueDestroyBlock.
     fn remote_mining(&mut self, start: bool) -> bool {
         let debug_stick = self
