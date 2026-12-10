@@ -27,9 +27,23 @@ pub struct Eye {
     /// Vivecraft's radial menu's quad (`RadialHandler`), in the eye's own frame, while it shows.
     pub radial: Option<GuiPanel>,
     /// The controllers (0 left, 1 right) as the eyes are given: each one's orientation and
-    /// its place from the camera, in the game's axes. The held item and arm are drawn there.
+    /// its place from the camera, in the game's axes. The held item and arm are drawn there
+    /// (`hand_space`): this is Vivecraft's controller pose, OpenXR's aim pose.
     pub hands: [Option<([f32; 4], [f32; 3])>; 2],
 }
+
+/// Starling VR: where the game builds the `left` or right controller's first-person hand
+/// (`Frame::hand`), in camera-relative blocks: each hand is laid out in its controller's own
+/// frame (x right, y up, -z where it points, 1 m to the block) and moved here, one run of
+/// `Frame::hand_items` or more per hand. The renderer tells the hands apart by the side each
+/// run's middle is on, takes this back off and puts the controller's pose (`Eye::hands`) there.
+/// A metre either side keeps a hand's runs (an arm, a trident: under a metre across) on its side.
+pub fn hand_space(left: bool) -> [f32; 3] {
+    [if left { -HAND_SPACE_SIDE } else { HAND_SPACE_SIDE }, 0.0, 0.0]
+}
+
+/// How far `hand_space` puts each hand from the camera.
+pub const HAND_SPACE_SIDE: f32 = 1.0;
 
 /// The quad the GUI (the HUD and any screen, drawn as on the flat window) is drawn on, as
 /// Vivecraft draws its `guiFramebuffer` (`GameRenderer.renderGuiLayer`).

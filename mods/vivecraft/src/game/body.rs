@@ -47,6 +47,10 @@ struct Histories {
     hmd_pivot: Vec3History,
     /// `controllerHistory`: the aim sources, 0 right, 1 left.
     controller: [Vec3History; 2],
+    /// `controllerForwardHistory`: the aim vectors (`getAimVector`), for the spyglass's lens.
+    controller_forward: [Vec3History; 2],
+    /// `controllerUpHistory`: the controllers' up (`controllerRotation * up`).
+    controller_up: [Vec3History; 2],
 }
 
 struct BodyState {
@@ -754,6 +758,7 @@ impl Game<'_> {
             {
                 set_player_no_gravity(p, false);
             }
+            self.vivecraft_vehicles_idle();
             *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Default::default();
             return;
@@ -791,8 +796,10 @@ impl Game<'_> {
             state.last_frame = Some(poses.frame);
             let pivot = hmd.position + hmd.custom_vector(RVec3::new(0.0, -0.1, 0.1));
             state.hist.hmd_pivot.add(pivot, now);
-            for (history, pose) in state.hist.controller.iter_mut().zip(controllers) {
-                history.add(pose.position, now);
+            for (c, pose) in controllers.into_iter().enumerate() {
+                state.hist.controller[c].add(pose.position, now);
+                state.hist.controller_forward[c].add(pose.direction(), now);
+                state.hist.controller_up[c].add(pose.custom_vector(RVec3::Y), now);
             }
         }
 
@@ -925,6 +932,27 @@ impl Game<'_> {
             crawl.reset(&mut w);
         }
         let screen_open = w.screen_is_open();
+
+        // The vehicle trackers (`RowTracker`, `HorseTracker`, `VehicleTracker`) and the
+        // spyglass's lenses (`vehicles.rs`).
+        let jumping = jump.isjumping();
+        let grabbing_ladder = climb.is_grabbing_ladder();
+        let vehicle_frame = super::fnr_vivecraft_vehicles::VehicleFrame {
+            settings: &settings,
+            poses: &poses,
+            lift,
+            room_pre: &room_pre,
+            world_pre: &world_pre,
+            hist: super::fnr_vivecraft_vehicles::VehicleHistories {
+                controller: &hist.controller,
+                forward: &hist.controller_forward,
+                up: &hist.controller_up,
+                now,
+            },
+            jumping,
+            grabbing_ladder,
+        };
+        self.vivecraft_vehicles_tick(&vehicle_frame, sneak);
         // The climb's no-gravity, again each tick it holds on (the server's attribute updates
         // replace the player's modifiers), and the hands' view of the climb.
         let grabbing = [climb.is_grabbing_ladder_with(0), climb.is_grabbing_ladder_with(1)];

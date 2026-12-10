@@ -460,6 +460,7 @@ impl Controls {
                 // A menu trigger is a pointer click only. Don't expose it through the
                 // controller/mod input bridge, where Minecraft can treat it as a pad button.
                 trigger: [self.triggers[1] && world, self.triggers[0] && world],
+                pointer_trigger: [self.triggers[1], self.triggers[0]],
                 grip: [self.squeezes[1], self.squeezes[0]],
                 primary: [a, x],
                 secondary: [b, y],

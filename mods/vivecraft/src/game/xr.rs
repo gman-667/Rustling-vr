@@ -10,6 +10,17 @@ use mod_vivecraft::settings::VRSettings;
 use mod_vivecraft::utils::math::DevicePose;
 use mod_vivecraft::{Quat, Vec3};
 
+/// Where `GuiHandler` put the screen's quad last frame (`guiPos_room`, `guiRotation_room`) and
+/// `GuiHandler.guiScale`, for the keyboard on the game's side (`KeyboardHandler.orientOverlay`
+/// puts the flat keyboard under the screen, and hit-tests it at the GUI's scale).
+static GUI_PLACE: std::sync::Mutex<(Option<Vec3>, Option<Quat>, f32)> =
+    std::sync::Mutex::new((None, None, 1.0));
+
+/// `GuiHandler.guiPos_room`, `guiRotation_room` and `guiScale`, as the headset last placed them.
+pub(in crate::game) fn vivecraft_gui_place() -> (Option<Vec3>, Option<Quat>, f32) {
+    *GUI_PLACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn pose(p: ext::Pose) -> DevicePose {
     DevicePose {
         position: Vec3::from_array(p.position),
@@ -91,7 +102,13 @@ impl Extension for Vivecraft {
             log::info!("Vivecraft: origin reset");
         }
         mcvr::publish_buttons(mcvr::Buttons {
-            trigger: b.trigger,
+            // A menu's trigger is the pointer's, except over Vivecraft's own overlay (the
+            // keyboard, drawn on the radial's quad), which only the mod hit-tests.
+            trigger: if !b.ingame && mcvr::radial_quad().is_some() {
+                b.pointer_trigger
+            } else {
+                b.trigger
+            },
             grip: b.grip,
             primary: b.primary,
             secondary: b.secondary,
@@ -108,7 +125,11 @@ impl Extension for Vivecraft {
     }
 
     fn overlay_up(&self) -> bool {
-        mcvr::radial_quad().is_some()
+        // The radial menu or the keyboard (both on the overlay quad) takes the triggers and
+        // grips; so does InteractTracker while the main hand is in something it can use
+        // (`keyVRInteract`, priority 5 over the in-game set: no attack while it owns the
+        // trigger). The right trigger and grip are the only ones the in-game pad maps there.
+        mcvr::radial_quad().is_some() || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
     }
 
     fn layout(&mut self, frame: &ext::Frame) -> Option<ext::Layout> {
@@ -133,7 +154,10 @@ impl Extension for Vivecraft {
             &ctx,
             frame.screen_open.then_some(ScreenKind::Other),
         );
-        // RadialHandler's quad, while the menu shows (the game sets it): GuiHandler.guiScale wide.
+        *GUI_PLACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (self.gui.gui_pos_room, self.gui.gui_rotation_room, self.gui.gui_scale);
+        // RadialHandler's or KeyboardHandler's quad, while one shows (the game sets it, the
+        // keyboard over the menu): GuiHandler.guiScale wide.
         let overlay = mcvr::radial_quad().map(|(position, rotation)| GuiQuad {
             position,
             rotation,
@@ -144,6 +168,8 @@ impl Extension for Vivecraft {
             gui: gui.map(|q| quad(q, frame.aspect)),
             cursor_valid: self.gui.controller_mouse_valid,
             overlay: overlay.map(|q| quad(q, frame.aspect)),
+            // VehicleTracker's turn with a boat or minecart (`worldRotation`).
+            turn: super::fnr_vivecraft_vehicles::vivecraft_take_vehicle_turn(),
         })
     }
 }

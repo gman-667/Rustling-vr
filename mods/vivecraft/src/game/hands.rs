@@ -12,7 +12,7 @@
 //! game's. Haptic pulses go to the controllers (`vivecraft_haptic_pulse`).
 use super::*;
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -78,13 +78,34 @@ fn millis() -> i64 {
 /// Whether Vivecraft's interact binding (`keyVRInteract`, priority 5 over the in-game set)
 /// owns controller `c`'s trigger and grip this tick (0 right, 1 left): the in-game mappings
 /// (attack, use, hotbar) should leave that controller's trigger and grip alone while it does.
-#[allow(dead_code)] // For the pad's XR mappings (game/interface/pad/mod.rs), not wired yet.
+/// Read by the headset each frame (`fnr_vivecraft_xr`'s `overlay_up`, which keeps the right
+/// trigger and grip from the game's pad: `MCVR`'s check of `interactTracker.isInteractActive`).
 pub(in crate::game) fn vivecraft_interact_owns(c: usize) -> bool {
-    HANDS
-        .try_lock()
-        .ok()
-        .and_then(|h| h.as_ref().map(|h| h.interact_enabled.get(c).copied().unwrap_or(false)))
-        .unwrap_or(false)
+    INTERACT_OWNS.get(c).is_some_and(|o| o.load(Ordering::Relaxed))
+}
+
+/// `keyVRInteract`'s enabled state per controller after the last tick, for other threads.
+static INTERACT_OWNS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// When interact last took each hand (for a log line at most once a second per hand).
+static INTERACT_LOGGED: Mutex<[Option<Instant>; 2]> = Mutex::new([None, None]);
+
+/// Publishes who owns each hand's trigger, logging a hand interact takes.
+fn publish_interact_owns(enabled: [bool; 2], what: [Option<String>; 2]) {
+    for c in 0..2 {
+        let was = INTERACT_OWNS[c].swap(enabled[c], Ordering::Relaxed);
+        if enabled[c] && !was {
+            let mut logged = INTERACT_LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+            if logged[c].is_none_or(|t| t.elapsed().as_secs_f32() >= 1.0) {
+                logged[c] = Some(Instant::now());
+                log::info!(
+                    "Vivecraft: interact takes the {} hand ({}): its trigger uses, no attack",
+                    if c == 0 { "main" } else { "off" },
+                    what[c].as_deref().unwrap_or("?")
+                );
+            }
+        }
+    }
 }
 
 /// Where a notched arrow flies, in the world (`VRPlayer.getRightClickLookOverride` with
@@ -292,6 +313,7 @@ impl Game<'_> {
             // Guess: with a device untracked the hands do nothing (Vivecraft has no such case).
             hands.interact_enabled = [false; 2];
             hands.interact_was_down = [false; 2];
+            publish_interact_owns([false; 2], [None, None]);
             hands.bow.reset();
             hands.eating.reset();
             self.vr_hands_hold_use(hands, false);
@@ -376,6 +398,14 @@ impl Game<'_> {
             hands.bow.reset();
         }
         hands.interact_enabled = g.interact_enabled;
+        let what = [0, 1].map(|c| {
+            hands
+                .interact
+                .in_block_pos(c)
+                .map(|p| format!("block {} {} {}", p.x, p.y, p.z))
+                .or_else(|| hands.interact.is_interact_active(c).then(|| "entity or item".into()))
+        });
+        publish_interact_owns(hands.interact_enabled, what);
         let aim = hands
             .bow
             .get_aim_vector()

@@ -49,6 +49,12 @@ name = "fnr_vivecraft_body"
 source = "src/game/body.rs"
 
 [[native.module]]
+id = "vehicles"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_vehicles"
+source = "src/game/vehicles.rs"
+
+[[native.module]]
 id = "teleport"
 file = "crates/horizon-client/src/game.rs"
 name = "fnr_vivecraft_teleport"

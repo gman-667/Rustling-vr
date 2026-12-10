@@ -238,6 +238,9 @@ impl Game<'_> {
             .is_some_and(|p| p.auto_spin_attack_ticks > 0);
         let items = self.visible_hand_items();
         let off_hand_empty = items[1].is_none();
+        // Starling VR: on a headset each hand is built in its controller's own frame
+        // (`xr_hand`), as Vivecraft draws both arms and both items there.
+        let xr = horizon_client_render::xr_bridge::active();
         // Combat feel Legacy: a sword is held up while use is held, as 1.8.9's block looked.
         // Only the picture changes: the clicks and what they send stay 26.3's.
         let legacy_block = self.pvp_legacy_look()
@@ -266,6 +269,18 @@ impl Game<'_> {
             let attack = attacks[i];
             let inverse_height =
                 horizon_client::first_person::equip_displacement(heights[i], scale);
+            // Starling VR: the main hand on the right controller (the one every pick aims
+            // with, `xr_aim`), the off hand on the left; this hand's geometry starts its own
+            // run, which the renderer moves onto that controller.
+            let xr_left = xr.then_some(hand == Hand::Off);
+            let to_world = match xr_left {
+                Some(left) => {
+                    runs.push((out.len() as u32, 0));
+                    xr_hand::base(left)
+                }
+                None => to_world,
+            };
+            let vr_swing = xr_hand::swing(attack);
             let snapshot = if mod_api::__private::listened(mod_api::HookId::RenderHand) {
                 item.as_ref()
                     .filter(|stack| stack.count > 0)
@@ -305,13 +320,23 @@ impl Game<'_> {
             } else {
                 to_world * native_hooks::hand_pose_matrix(pose)
             };
-            // The main hand on its arm, the off hand on the other one.
-            let left = self.settings.main_hand_left != (hand == Hand::Off);
+            // The main hand on its arm, the off hand on the other one (on a headset, the
+            // controller's side).
+            let left = xr_left.unwrap_or(self.settings.main_hand_left != (hand == Hand::Off));
+            let slim = self.player_model.as_ref().is_some_and(|m| m.slim);
             // A Legacy sword held up hides the off hand's shield.
             if hand == Hand::Off && legacy_block {
                 continue;
             }
+            // Vivecraft's renderArmWithItem: each controller's arm, with or without an item.
+            if xr && !self.own_invisible() {
+                let m = to_world * vr_swing * xr_hand::arm(left, slim);
+                self.first_person_arm(left, m, packed, a, &mut out);
+            }
             let Some(stack) = item else {
+                if xr {
+                    continue;
+                }
                 // renderArmWithItem: only the main hand's empty arm shows,
                 // on the main arm (the left one with the main hand set to
                 // left), and not while the player is invisible.
@@ -326,6 +351,14 @@ impl Game<'_> {
                 continue;
             };
             let item_id = self.rendered_item_id(&stack.item);
+            if let Some(id) = maps::map_id(&stack)
+                && xr
+            {
+                // Vivecraft: one map in each hand that holds one (renderMap at its Map pose).
+                runs.push((out.len() as u32, item_id));
+                self.held_map(to_world * vr_swing * xr_hand::map(), id, packed, &mut out);
+                continue;
+            }
             if let Some(id) = maps::map_id(&stack) {
                 use horizon_client::first_person::{MapHold, map_arm_poses, one_handed_map_pose};
                 let hold = MapHold::of(hand, off_hand_empty);
@@ -427,7 +460,8 @@ impl Game<'_> {
                 m *= glam::Mat4::from_scale(glam::Vec3::splat(f32::from(shield_size) / 100.0));
             }
             // Seeded by the player id plus the context ordinal.
-            let (context, seed) = if left {
+            // Vivecraft draws both hands' items with the right hand's display.
+            let (context, seed) = if left && !xr {
                 (
                     horizon_assets::item_model::DisplayContext::FirstPersonLeftHand,
                     3,
@@ -444,8 +478,15 @@ impl Game<'_> {
                 horizon_client::cit::Hand::Main
             };
             let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            // Vivecraft's applyFirstPersonItemTransforms, in the controller's frame (its block
+            // items tell a 3D model from a flat one by `isGui3d`, the first layer's block light).
+            if xr {
+                let kind = self.xr_item_kind(&stack, state.uses_block_light());
+                m = to_world * vr_swing * xr_hand::item(kind, hand == Hand::Main, using, ticks_used);
+            }
             // Combat feel Legacy: 1.8.9's pose for a flat item drawn with vanilla's display.
             if self.pvp_legacy_look()
+                && !xr
                 && !state.layers.is_empty()
                 && state
                     .layers
@@ -481,6 +522,55 @@ impl Game<'_> {
             vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
         }
         (out, runs)
+    }
+    /// Starling VR: Vivecraft's `VivecraftItemRendering.getTransformType` for `stack`, by its
+    /// id where Vivecraft tests the item's class; `gui3d` is its model's `isGui3d`.
+    fn xr_item_kind(&self, stack: &ItemStack, gui3d: bool) -> xr_hand::Kind {
+        use horizon_core::use_animation::UseAnimation;
+        use xr_hand::Kind;
+        let animation = self.item_use_animation(stack);
+        if matches!(animation, UseAnimation::Eat | UseAnimation::Drink) {
+            return Kind::Noms;
+        }
+        let id = stack.item.strip_prefix("minecraft:").unwrap_or(&stack.item);
+        // `instanceof BlockItem` (an item that places a block: seeds too).
+        if self.res.behaviours().item_binding(&stack.item).is_some() {
+            return if id.ends_with("torch") {
+                Kind::BlockStick
+            } else if gui3d {
+                Kind::Block3d
+            } else {
+                Kind::Item
+            };
+        }
+        match id {
+            _ if animation == UseAnimation::Bow => Kind::Bow,
+            _ if id.ends_with("_sword") => Kind::Sword,
+            "shield" => Kind::Shield,
+            // Guess: 26.x's spears are held as Vivecraft holds the trident.
+            "trident" => Kind::Spear,
+            _ if animation == UseAnimation::Spear || id.ends_with("_spear") => Kind::Spear,
+            "crossbow" => Kind::Crossbow,
+            "compass" | "recovery_compass" | "clock" => Kind::Compass,
+            "fishing_rod" | "carrot_on_a_stick" | "warped_fungus_on_a_stick" => Kind::ToolRod,
+            // SwingTracker.isTool (DiggerItem, HoeItem, ShearsItem, ArrowItem and a few sticks);
+            // Guess: the mace, which 1.18 lacks, as a tool.
+            _ if id.ends_with("_pickaxe")
+                || id.ends_with("_axe")
+                || id.ends_with("_shovel")
+                || id.ends_with("_hoe")
+                || id.ends_with("arrow")
+                || matches!(
+                    id,
+                    "shears" | "bone" | "blaze_rod" | "breeze_rod" | "stick" | "debug_stick"
+                        | "flint_and_steel" | "mace"
+                ) =>
+            {
+                Kind::Tool
+            }
+            "spyglass" => Kind::Telescope,
+            _ => Kind::Item,
+        }
     }
     /// WeatherEffectRenderer: rain and snow columns within the weather radius.
     pub(super) fn weather_geometry(
@@ -644,5 +734,197 @@ mod crumbling_sprite_tests {
             crumbling_sprite(&sprites, true),
             [0.5, 0.0, 16.0 / 1024.0, 16.0 / 1024.0]
         );
+    }
+}
+
+/// Starling VR: Vivecraft's first-person hands (`ItemInHandRenderer.renderArmWithItem` in its VR
+/// patch, `VivecraftItemRendering.applyFirstPersonItemTransforms`), in its controller's frame.
+///
+/// The transform chain (see `horizon_client_render::xr_bridge::hand_space`):
+/// - Vivecraft's controller frame is the controller pose with SteamVR's "tip" component
+///   (MCVR.updateAim: `controllerPose * getControllerComponentTransform("tip")`), and
+///   QuestCraft's OpenXR port uses the OpenXR *aim* pose for it (MCOpenXR: `aimSpace` into
+///   `controllerPose`; the grip only gives `handRotation`). So the frame here is the aim pose:
+///   x right, y up, -z where the controller points, in metres, 1 m to the block
+///   (`worldScale` 1).
+/// - `GameRenderer.SetupRenderingAtController` puts the pose stack there; everything below is
+///   multiplied after it, in Vivecraft's order (a PoseStack's `translate`/`mulPose` are
+///   post-multiplications, as glam's `a * b` with `b` applied first).
+/// - The game builds each hand in that frame, at `base(left)` in camera-relative space; the
+///   renderer takes `base` back off and puts the controller's aim pose (`Eye::hands`) there.
+pub(super) mod xr_hand {
+    use glam::{Mat4, Vec3};
+
+    fn rx(d: f32) -> Mat4 {
+        Mat4::from_rotation_x(d.to_radians())
+    }
+    fn ry(d: f32) -> Mat4 {
+        Mat4::from_rotation_y(d.to_radians())
+    }
+    fn rz(d: f32) -> Mat4 {
+        Mat4::from_rotation_z(d.to_radians())
+    }
+    fn t(x: f32, y: f32, z: f32) -> Mat4 {
+        Mat4::from_translation(Vec3::new(x, y, z))
+    }
+
+    /// Where the `left` or right controller's hand is built, in camera-relative space.
+    pub(in crate::game) fn base(left: bool) -> Mat4 {
+        Mat4::from_translation(Vec3::from(horizon_client_render::xr_bridge::hand_space(left)))
+    }
+
+    /// `transformFirstPersonVR` with `swingType` Attack (Vivecraft's default): the hand
+    /// tips 30 degrees about a point 0.2 behind it while it swings.
+    pub(in crate::game) fn swing(progress: f32) -> Mat4 {
+        if progress == 0.0 {
+            return Mat4::IDENTITY;
+        }
+        let pi = std::f32::consts::PI;
+        let tip = if progress > 0.5 {
+            (progress * pi + pi).sin()
+        } else {
+            (progress * 3.0 * pi).sin()
+        };
+        t(0.0, 0.0, 0.2) * rx(tip * 30.0) * t(0.0, 0.0, -0.2)
+    }
+
+    /// `renderPlayerArm` (VR): the arm 0.4 of the model's size, its hand end at the controller
+    /// and the shoulder end 0.3 behind it along +z, centred on the controller's axis.
+    pub(in crate::game) fn arm(left: bool, slim: bool) -> Mat4 {
+        let f = if left { -1.0 } else { 1.0 };
+        Mat4::from_scale(Vec3::splat(0.4))
+            * t(if slim { 0.345 } else { 0.375 } * -f, 0.0, if slim { 0.785 } else { 0.75 })
+            * rx(-90.0)
+            * ry(180.0)
+    }
+
+    /// The Map transform type, before vanilla's `renderMap` (`held_map`).
+    pub(in crate::game) fn map() -> Mat4 {
+        t(0.0, 0.16, -0.075) * rx(-45.0) * Mat4::from_scale(Vec3::splat(0.75))
+    }
+
+    /// `VivecraftItemTransformType`, as `getTransformType` picks it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::game) enum Kind {
+        /// Also Block_Item (a flat block item).
+        Item,
+        Block3d,
+        BlockStick,
+        Shield,
+        Sword,
+        Tool,
+        ToolRod,
+        /// Bow_Roomscale (Guess: the bow tracker on, as it is standing; Bow_Roomscale_Drawing's
+        /// aim along the arrow is not ported).
+        Bow,
+        Spear,
+        Noms,
+        Crossbow,
+        Telescope,
+        Compass,
+    }
+
+    /// `applyFirstPersonItemTransforms` with `gunAngle` 0 (QuestCraft never sets it: OpenXR
+    /// has no "tip"/"handgrip" components), before the item's own FIRST_PERSON_RIGHT_HAND
+    /// display. `ticks_used` counts a trident's charge while `using`.
+    pub(in crate::game) fn item(kind: Kind, main_hand: bool, using: bool, ticks_used: f32) -> Mat4 {
+        let k = if main_hand { 1.0 } else { -1.0 };
+        let mut pre = Mat4::IDENTITY;
+        let mut scale = 0.7;
+        let (mut x, mut y, mut z) = (-0.05, 0.005, 0.0);
+        let mut rotation = rx(-110.0);
+        match kind {
+            // Swords and tools (Vivecraft's arrows also turn 180 degrees first: not ported).
+            Kind::Sword | Kind::Tool => {}
+            Kind::Telescope => {
+                rotation = Mat4::IDENTITY;
+                (x, y, z) = (0.0, 0.0, 0.0);
+            }
+            Kind::Item => {
+                rotation = rz(180.0) * rx(-135.0);
+                scale = 0.4;
+                x += 0.08;
+                z -= 0.08;
+            }
+            Kind::Noms => {
+                rotation = rz(180.0) * rx(-135.0);
+                z += 0.02;
+                x += 0.08;
+                scale = 0.4;
+            }
+            Kind::Compass => {
+                rotation = ry(90.0) * rx(25.0);
+                scale = 0.4;
+            }
+            Kind::Block3d => {
+                scale = 0.3;
+                z -= 0.1;
+                x += 0.05;
+            }
+            Kind::BlockStick => {
+                rotation = rx(-45.0);
+                y -= 0.105;
+                z -= 0.1;
+            }
+            Kind::ToolRod => {
+                z -= 0.15;
+                y -= 0.02;
+                x += 0.05;
+                rotation *= rx(40.0);
+                scale = 0.8;
+            }
+            Kind::Crossbow => {
+                x += 0.01;
+                z -= 0.02;
+                y -= 0.02;
+                scale = 0.5;
+                rotation = ry(10.0);
+            }
+            Kind::Bow => {
+                // Bow_Roomscale turns the stack itself before the rest.
+                pre = rx(-110.0);
+                rotation = Mat4::IDENTITY;
+                y -= 0.25;
+                z += 0.025;
+                x -= 0.0225;
+                scale = 1.0;
+            }
+            Kind::Spear => {
+                rotation = Mat4::IDENTITY;
+                x -= 0.135;
+                z += 0.575;
+                scale = 0.6;
+                let charge = if using { ticks_used.clamp(0.0, 10.0) } else { 0.0 };
+                rotation *= rx(-65.0);
+                z += -0.75 + charge / 10.0 * 0.25;
+            }
+            Kind::Shield => {
+                scale = 0.4;
+                y += 0.21;
+                if k > 0.0 {
+                    rotation *= rx(105.0);
+                    x += 0.11;
+                } else {
+                    rotation *= rx(115.0);
+                    x -= 0.015;
+                }
+                z += 0.1;
+                // Raised while blocking (Vivecraft also eases it in with the equip height).
+                if using {
+                    rotation *= rx(k * 5.0) * rz(-5.0);
+                    y -= 0.12;
+                    if k > 0.0 {
+                        z -= 0.1;
+                        x += 0.04;
+                    } else {
+                        z -= 0.11;
+                        x += 0.19;
+                    }
+                    rotation *= ry(k * 90.0);
+                }
+                rotation *= ry(k * -90.0);
+            }
+        }
+        pre * t(x, y, z) * rotation * Mat4::from_scale(Vec3::splat(scale))
     }
 }

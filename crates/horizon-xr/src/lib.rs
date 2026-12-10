@@ -657,7 +657,12 @@ impl Run {
             },
             cursor_valid: screen_open,
             overlay: None,
+            turn: 0.0,
         });
+        // The mod's turn (a vehicle's), from the next frame on, as a snap turn's.
+        if layout.turn != 0.0 && layout.turn.is_finite() {
+            self.turn = (self.turn + layout.turn).rem_euclid(360.0);
+        }
         let cursor = (screen_open && layout.cursor_valid)
             .then_some(self.controls.cursor())
             .flatten()
@@ -674,12 +679,16 @@ impl Run {
                 cursor,
             }
         };
-        // The hands and held items sit on the grips (QuestCraft's controller pose), where the
-        // controllers' models are; the aims are for pointing.
+        // The hands and held items sit on the aim poses: Vivecraft's controller pose is SteamVR's
+        // "tip" component (MCVR.updateAim), and QuestCraft's OpenXR port reads the aim pose into
+        // it (MCOpenXR: `aimSpace` to `controllerPose`; the grip gives only `handRotation`). Its
+        // arm ends there and runs 0.3 m back along +z through the controller, and its item
+        // offsets (`xr_hand::item` in the game) are measured from it. Guess: with only the grip
+        // tracked, the grip stands in (its -z tilts up from the aim's by the grip's angle).
         let grips = self.controls.scene.grips;
         let aims = self.controls.scene.hands;
         let hand_poses = [0, 1].map(|i| {
-            let pose = grips[i].or(aims[i])?;
+            let pose = aims[i].or(grips[i])?;
             let r = math::multiply(world, pose.orientation);
             let p = pose.position;
             let o = math::rotate(

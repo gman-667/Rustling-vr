@@ -3,10 +3,21 @@
 //! and their triggers press (`RadialHandler.processBindings`), and a press clicks the key
 //! binding its button names. Its picture is drawn at the end of the HUD batch, from
 //! `HudBatch::xr_radial_from`, which the renderer puts on the radial menu's own quad.
+//!
+//! The keyboard (`KeyboardHandler` with the flat `GuiKeyboard`) goes the same way: it opens on
+//! a text field (`autoOpenKeyboard`, a field that can't lose focus, or a click on the field), on
+//! `vivecraft.key.toggleKeyboard` (the radial menu's button, or the left stick's click on a
+//! menu), sits under the open screen or ahead of the head, takes both controllers' rays, and its
+//! keys type into the focused field as the game's input method and keys would. Its picture
+//! goes on the same overlay quad (one of the two shows at a time).
 use super::*;
 
 use std::sync::Mutex;
-use mod_vivecraft::gameplay::screenhandlers::gui_handler::GuiContext;
+use mod_vivecraft::gameplay::screenhandlers::GuiHandler;
+use mod_vivecraft::gameplay::screenhandlers::gui_handler::{GuiContext, ScreenKind};
+use mod_vivecraft::gameplay::screenhandlers::keyboard_handler::{KeyboardHandler, KeyboardInput};
+use mod_vivecraft::gui::physical_keyboard::{KeyboardEvent, glfw};
+use std::sync::atomic::{AtomicBool, Ordering};
 use mod_vivecraft::gameplay::screenhandlers::radial_handler::{
     ControllerType, RadialEvent, RadialHandler, RadialInput,
 };
@@ -17,6 +28,56 @@ use mod_vivecraft::provider::mcvr;
 struct Radial {
     handler: RadialHandler,
     last: mcvr::Buttons,
+    keyboard: KeyboardHandler,
+    /// A text field had focus last frame.
+    focused: bool,
+    /// A screen was open last frame.
+    screen_open: bool,
+    /// Frames the screen has been open (a field focused in its first ones was focused by the
+    /// screen, not by a click).
+    screen_frames: u32,
+    /// The pointer's left button was down last frame.
+    mouse_down: bool,
+    /// Frames left to see whether a click landed on a text field.
+    tap_pending: u8,
+}
+
+/// `vivecraft.key.toggleKeyboard` pressed (the radial menu's button), for the next frame.
+static TOGGLE_KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+/// `Utils.milliTime()`.
+fn millis() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
+}
+
+/// The game's key for a GLFW key the keyboards press.
+fn glfw_key(key: i32) -> Option<KeyCode> {
+    Some(match key {
+        glfw::KEY_C => KeyCode::KeyC,
+        glfw::KEY_V => KeyCode::KeyV,
+        glfw::KEY_X => KeyCode::KeyX,
+        glfw::KEY_SLASH => KeyCode::Slash,
+        glfw::KEY_ESCAPE => KeyCode::Escape,
+        glfw::KEY_ENTER => KeyCode::Enter,
+        glfw::KEY_TAB => KeyCode::Tab,
+        glfw::KEY_BACKSPACE => KeyCode::Backspace,
+        glfw::KEY_RIGHT => KeyCode::ArrowRight,
+        glfw::KEY_LEFT => KeyCode::ArrowLeft,
+        glfw::KEY_DOWN => KeyCode::ArrowDown,
+        glfw::KEY_UP => KeyCode::ArrowUp,
+        glfw::KEY_LEFT_CONTROL => KeyCode::ControlLeft,
+        _ => return None,
+    })
+}
+
+/// What the frame's overlay draws, once the lock is let go.
+enum Overlay {
+    Radial(mod_vivecraft::gui::gui_radial::GuiRadial, mod_vivecraft::gui::gui_radial::Hovered),
+    Keyboard(
+        mod_vivecraft::gui::gui_keyboard::GuiKeyboard,
+        mod_vivecraft::gui::gui_radial::Hovered,
+    ),
 }
 
 static RADIAL: Mutex<Option<Radial>> = Mutex::new(None);
@@ -36,10 +97,36 @@ fn key_name(name: &str) -> Option<String> {
 }
 
 impl Game<'_> {
-    /// The radial menu's frame: its bindings, then its picture at the end of `batch`.
+    /// The radial menu's and the keyboard's frame: their bindings, then the one showing's
+    /// picture at the end of `batch`.
     pub(in crate::game) fn draw_vivecraft_radial(&mut self, batch: &mut HudBatch, size: [u32; 2]) {
+        // What the keyboard reads of the game before the lock: a text field with focus, the
+        // kind of field, a click on one (`mc.screen`, `EditBox.isFocused`).
+        let screen_open = !(self.screen == Screen::Playing
+            && !self.screen_over_playing()
+            && self.title.is_none());
+        let focused = self.text_field_focused();
+        let context = self.text_context();
+        let mouse_down = self.physical_buttons.contains(&MouseButton::Left);
         let mut guard = RADIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let radial = guard.get_or_insert_with(Radial::default);
+        let clicked = mouse_down && !std::mem::replace(&mut radial.mouse_down, mouse_down);
+        if clicked && screen_open {
+            radial.tap_pending = 6;
+        }
+        let on_field = if radial.tap_pending > 0 {
+            radial.tap_pending -= 1;
+            drop(guard);
+            let on = self.on_text_field() == Some(true);
+            guard = RADIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            on
+        } else {
+            false
+        };
+        let radial = guard.get_or_insert_with(Radial::default);
+        if on_field {
+            radial.tap_pending = 0;
+        }
         let buttons = mcvr::buttons();
         let last = std::mem::replace(&mut radial.last, buttons);
         let settings = mod_vivecraft::settings::shared().clone();
@@ -58,7 +145,7 @@ impl Game<'_> {
             hit_block: None,
             slim: false,
             sneaking: false,
-            keyboard_showing: false,
+            keyboard_showing: radial.keyboard.is_showing(),
         };
         let gui = [batch.width as i32, batch.height as i32];
         let atlas = &self.gui.atlas;
@@ -81,6 +168,19 @@ impl Game<'_> {
                 &key_name,
                 &text_width,
             );
+            // Guess: the menu opening puts the keyboard away (one overlay quad).
+            if showing {
+                radial.keyboard.set_overlay_showing(
+                    false,
+                    false,
+                    &mut settings.clone(),
+                    &ctx,
+                    None,
+                    gui,
+                    &mut GuiHandler::default(),
+                    &mut RadialHandler::default(),
+                );
+            }
         }
         let aspect = batch.height / batch.width;
         radial.handler.process_gui(&settings, &ctx, 1.0, aspect, size);
@@ -96,37 +196,199 @@ impl Game<'_> {
         };
         let events =
             radial.handler.process_bindings(&settings, &input, gui, size, &key_name, &text_width);
-        let showing = radial.handler.is_showing();
-        mcvr::set_radial_quad(
-            showing.then_some((radial.handler.pos_room, radial.handler.rotation_room)),
-        );
-        let hovered = showing.then(|| radial.handler.ui.hovered(gui, size));
-        let ui = radial.handler.ui.clone();
+
+        // KeyboardHandler. Guess: the flat keyboard (`GuiKeyboard`) whatever `physicalKeyboard`
+        // says, as only it can go on the overlay quad; the 3D one is not drawn yet.
+        let mut kb_settings = settings.clone();
+        kb_settings.physical_keyboard = false;
+        let (gui_pos_room, gui_rotation_room, gui_scale) =
+            super::fnr_vivecraft_xr::vivecraft_gui_place();
+        let mut gui_handler = GuiHandler::default();
+        gui_handler.gui_pos_room = gui_pos_room.filter(|_| screen_open);
+        gui_handler.gui_rotation_room = gui_rotation_room.filter(|_| screen_open);
+        gui_handler.gui_scale = gui_scale;
+        let screen = screen_open.then_some(ScreenKind::Other);
+        if screen_open != radial.screen_open {
+            radial.screen_frames = 0;
+            radial.screen_open = screen_open;
+            // GuiHandler.onScreenChanged: a keyboard opened for a screen goes with it
+            // (`keyboardForGui`), else it is placed again (`orientOverlay(newScreen != null)`).
+            if !screen_open && radial.keyboard.keyboard_for_gui {
+                radial.keyboard.set_overlay_showing(
+                    false,
+                    false,
+                    &mut kb_settings,
+                    &ctx,
+                    screen,
+                    gui,
+                    &mut gui_handler,
+                    &mut radial.handler,
+                );
+            } else {
+                radial.keyboard.orient_overlay(screen_open, &kb_settings, &ctx, &gui_handler);
+            }
+        } else if screen_open {
+            radial.screen_frames = radial.screen_frames.saturating_add(1);
+        }
+        // The screen's quad is placed by the headset a frame after it opens: the keyboard
+        // follows it under the screen once it is known.
+        if radial.keyboard.is_showing()
+            && screen_open
+            && !radial.keyboard.keyboard_for_gui
+            && gui_handler.gui_pos_room.is_some()
+        {
+            radial.keyboard.orient_overlay(true, &kb_settings, &ctx, &gui_handler);
+        }
+        // EditBox.setFocused (autoOpenKeyboard), a field that can't lose focus (chat, a sign, a
+        // book, a command block), or a click on a field: the keyboard opens.
+        let gained = focused && !radial.focused;
+        radial.focused = focused;
+        let fixed = matches!(context, Some("chat" | "sign" | "book" | "command"));
+        let open = (gained && (kb_settings.auto_open_keyboard || fixed))
+            || (gained && screen_open && radial.screen_frames > 10)
+            || (on_field && focused);
+        // vivecraft.key.toggleKeyboard: the radial menu's button, or (Guess: Starling's menus
+        // have no binding of their own) the left stick's click while a screen is open.
+        let toggle = TOGGLE_KEYBOARD.swap(false, Ordering::Relaxed)
+            || (screen_open && buttons.stick_click[1] && !last.stick_click[1]);
+        let want = if toggle {
+            Some(!radial.keyboard.is_showing())
+        } else if open && !radial.keyboard.is_showing() {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(want) = want {
+            radial.keyboard.set_overlay_showing(
+                want,
+                false,
+                &mut kb_settings,
+                &ctx,
+                screen,
+                gui,
+                &mut gui_handler,
+                &mut radial.handler,
+            );
+            log::info!(
+                "Vivecraft: keyboard {} ({})",
+                if radial.keyboard.is_showing() { "shown" } else { "hidden" },
+                context.unwrap_or("no text field")
+            );
+        }
+        let mut key_events = Vec::new();
+        let mut key_hovered = None;
+        if radial.keyboard.is_showing() {
+            key_events.extend(radial.keyboard.process_gui(
+                &kb_settings,
+                &ctx,
+                gui_scale,
+                aspect,
+                size,
+                screen_open,
+                millis(),
+            ));
+            // keyKeyboardClick and keyKeyboardShift: the triggers and the grips. Guess: with a
+            // screen open the headset hides the triggers from the mod (menus are the laser's),
+            // so A and X click the keyboard there too.
+            let click_down = [0, 1].map(|c| {
+                buttons.trigger[c] || (screen_open && buttons.primary[c])
+            });
+            let last_down =
+                [0, 1].map(|c| last.trigger[c] || (screen_open && last.primary[c]));
+            let kb_input = KeyboardInput {
+                shift_pressed: (buttons.grip[0] && !last.grip[0])
+                    || (buttons.grip[1] && !last.grip[1]),
+                shift_down: buttons.grip[0] || buttons.grip[1],
+                click_pressed: [0, 1].map(|c| click_down[c] && !last_down[c]),
+                click_down,
+            };
+            let pressed = radial.keyboard.process_bindings(&kb_settings, &kb_input, gui, size);
+            // Guess: a key pressed pulses the controller as PhysicalKeyboard's do (600 µs);
+            // GuiKeyboard's clicks have none of their own.
+            if !pressed.is_empty() {
+                for c in 0..2 {
+                    if kb_input.click_pressed[c] && radial.keyboard.is_using_controller(if c == 0 {
+                        ControllerType::Right
+                    } else {
+                        ControllerType::Left
+                    }) {
+                        super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(c, 600);
+                    }
+                }
+            }
+            key_events.extend(pressed);
+            let hovered = radial.keyboard.ui.hovered(&kb_settings, gui, size);
+            key_hovered = Some(hovered);
+        }
+
+        let keyboard = radial.keyboard.is_showing();
+        let showing = radial.handler.is_showing() && !keyboard;
+        mcvr::set_radial_quad(if keyboard {
+            Some((radial.keyboard.pos_room, radial.keyboard.rotation_room))
+        } else {
+            showing.then_some((radial.handler.pos_room, radial.handler.rotation_room))
+        });
+        let overlay = if let Some(hovered) = key_hovered {
+            Some(Overlay::Keyboard(radial.keyboard.ui.clone(), hovered))
+        } else if showing {
+            let hovered = radial.handler.ui.hovered(gui, size);
+            Some(Overlay::Radial(radial.handler.ui.clone(), hovered))
+        } else {
+            None
+        };
         drop(guard);
         for event in events {
             if let RadialEvent::Press(RadialPress::Binding(name)) = event {
                 self.vivecraft_press_binding(&name);
             }
         }
-        let Some(hovered) = hovered else { return };
-        // GuiRadial.render: renderBackground (in a world, Screen's dark gradient), the buttons
-        // each lit by the cursor over it, then both cursors (drawMouseMenuQuad).
+        self.vivecraft_keyboard_events(key_events);
+        let Some(overlay) = overlay else { return };
+        // TwoHandedScreen.render: a cursor coming onto a button pulses its controller.
+        let hovered = match &overlay {
+            Overlay::Radial(_, h) | Overlay::Keyboard(_, h) => *h,
+        };
+        if hovered.pulse_right {
+            super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(0, 300);
+        }
+        if hovered.pulse_left {
+            super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(1, 300);
+        }
+        // GuiRadial.render / GuiKeyboard.render: renderBackground (in a world, Screen's dark
+        // gradient), the buttons each lit by the cursor over it (and the keyboard's title),
+        // then both cursors (drawMouseMenuQuad).
         batch.xr_radial_from = Some(batch.vertices.len() as u32);
         let atlas = &self.gui.atlas;
         batch.fill_gradient(atlas, (0.0, 0.0, batch.width, batch.height), 0xC010_1010, 0xD010_1010);
-        for b in &ui.buttons {
-            let hover = hovered.left == Some(b.index) || hovered.right == Some(b.index);
+        let draw_button = |batch: &mut HudBatch, x: i32, y: i32, w: i32, h: i32, label: &str, hover: bool| {
             horizon_client::ui::button(
                 batch,
                 atlas,
-                b.x as f32,
-                b.y as f32,
-                b.width as f32,
-                b.height as f32,
-                &horizon_client::text::Text::literal(b.label.clone()),
+                x as f32,
+                y as f32,
+                w as f32,
+                h as f32,
+                &horizon_client::text::Text::literal(label.to_owned()),
                 true,
                 hover,
             );
+        };
+        match &overlay {
+            Overlay::Radial(ui, _) => {
+                for b in &ui.buttons {
+                    let hover = hovered.left == Some(b.index) || hovered.right == Some(b.index);
+                    draw_button(batch, b.x, b.y, b.width, b.height, &b.label, hover);
+                }
+            }
+            Overlay::Keyboard(ui, _) => {
+                let title = mod_vivecraft::gui::gui_keyboard::TITLE;
+                let w = atlas.font.width(title);
+                batch.text(atlas, title, ui.width as f32 / 2.0 - w / 2.0, 2.0, 0xFF_FFFFFF, true);
+                for (i, b) in ui.buttons.iter().enumerate() {
+                    let hover = hovered.left == Some(i) || hovered.right == Some(i);
+                    draw_button(batch, b.x, b.y, b.width, b.height, &b.label, hover);
+                }
+            }
         }
         let scale = mod_vivecraft::settings::shared().menu_crosshair_scale;
         let s = 15.0 * scale;
@@ -147,9 +409,68 @@ impl Game<'_> {
         }
     }
 
+    /// `InputSimulator`'s calls from the keyboard: characters go into the focused text field
+    /// as the input method's would, keys as the keyboard's (a title screen's field takes
+    /// Backspace, Enter and Tab itself, as it does from Android's keyboard).
+    fn vivecraft_keyboard_events(&mut self, events: Vec<KeyboardEvent>) {
+        for event in events {
+            match event {
+                KeyboardEvent::TypeChar(c) => self.ime_commit(&c.to_string()),
+                KeyboardEvent::PressKey(key) => {
+                    let Some(key) = glfw_key(key) else { continue };
+                    if key == KeyCode::ControlLeft {
+                        self.physical_keys.insert(key);
+                        continue;
+                    }
+                    if self.title.as_mut().is_some_and(|t| t.text_focused()) {
+                        match key {
+                            KeyCode::Backspace => {
+                                self.title_edit(None, true);
+                                continue;
+                            }
+                            KeyCode::Enter => {
+                                if let Some(t) = self.title.as_mut() {
+                                    t.confirm_edit();
+                                }
+                                continue;
+                            }
+                            KeyCode::Tab => {
+                                if let Some(t) = self.title.as_mut() {
+                                    t.tab();
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Err(e) = self.control_key_down(key, key) {
+                        log::warn!("Vivecraft: keyboard: {key:?}: {e:?}");
+                    }
+                }
+                KeyboardEvent::ReleaseKey(key) => {
+                    let Some(key) = glfw_key(key) else { continue };
+                    self.keys.remove(&key);
+                    self.physical_keys.remove(&key);
+                }
+                // SimpleSoundInstance.forUI(UI_BUTTON_CLICK, 1.0F): volume 0.25.
+                KeyboardEvent::ClickSound => {
+                    self.audio.play("minecraft:ui.button.click", None, 0.25, 1.0);
+                }
+                KeyboardEvent::HapticPulse(controller, micros) => {
+                    let c = if controller == ControllerType::Left { 1 } else { 0 };
+                    super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(c, micros);
+                }
+            }
+        }
+    }
+
     /// `VRInputAction.pressBinding(); unpressBinding(2)` for the binding `name`: a vanilla key
-    /// binding is clicked; Vivecraft's own are not hooked up yet.
+    /// binding is clicked; of Vivecraft's own, the keyboard's toggle.
     fn vivecraft_press_binding(&mut self, name: &str) {
+        if name.eq_ignore_ascii_case("vivecraft.key.toggleKeyboard") {
+            TOGGLE_KEYBOARD.store(true, Ordering::Relaxed);
+            return;
+        }
         if name.starts_with("vivecraft.") {
             log::info!("Vivecraft: radial menu: {name} is not hooked up yet");
             return;

@@ -18,7 +18,11 @@ pub struct Pose {
 /// The controllers' buttons this frame, each `[right, left]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Buttons {
+    /// The triggers, in a world only (a menu's trigger is the pointer's click).
     pub trigger: [bool; 2],
+    /// The triggers as they are, menus too: for a mod's own overlay over a menu (Vivecraft's
+    /// keyboard), which the pointer's clicks don't reach.
+    pub pointer_trigger: [bool; 2],
     pub grip: [bool; 2],
     /// A and X.
     pub primary: [bool; 2],
@@ -77,6 +81,9 @@ pub struct Layout {
     /// A second quad drawn over the world (Vivecraft's radial menu), from the HUD's vertices
     /// after `HudBatch::xr_radial_from`.
     pub overlay: Option<Quad>,
+    /// Degrees to add to the headset's turn (the world's yaw around the player), as a snap turn
+    /// does: Vivecraft's `VehicleTracker` turning the view with a boat or minecart.
+    pub turn: f32,
 }
 
 /// A VR mod. Every method runs on the render thread, once a frame, in this order: `begin`,
