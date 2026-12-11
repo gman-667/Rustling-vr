@@ -31,7 +31,138 @@ pub enum Press {
     Done,
     /// Load Defaults (`btnDefaults`).
     Defaults,
+    /// `GuiRadialConfiguration`: the radial button `i` (0 at the top, clockwise) picks a binding
+    /// (`selectedIndex = i; isselectmode = true`).
+    RadialSlot(usize),
+    /// `GuiRadialConfiguration`: Alternate Set / Main Set (`isShift = !isShift`).
+    RadialSet,
+    /// `GuiRadialConfiguration`: Cancel in the binding list.
+    RadialCancel,
+    /// `GuiRadialConfiguration`: Clear in the binding list (`setKey(null)`).
+    RadialClear,
     Nothing,
+}
+
+/// A row of a screen's list (`ObjectSelectionList.Entry`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListRow {
+    /// `GuiRadialItemsList.CategoryEntry`: a category's label, centred.
+    Category(String),
+    /// `GuiRadialItemsList.MappingEntry`: a key mapping (its name, and its label).
+    Mapping { name: String, label: String },
+    /// `GuiQuickCommandsList.CommandEntry`: quick command `i`'s text box (200 wide) and its
+    /// X button (18 by 18, 2 to its right).
+    Command(usize),
+}
+
+/// `AbstractSelectionList` as `ObjectSelectionList` lays it out (1.18): rows `item_height`
+/// high between `top` and `bottom`, 220 wide in the middle, the scroll bar at `width / 2 +
+/// 124`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListView {
+    pub top: i32,
+    pub bottom: i32,
+    pub item_height: i32,
+    pub scroll: f64,
+    pub rows: Vec<ListRow>,
+    /// The pointer's last y while the scroll bar is dragged (`scrolling`).
+    scrolling: Option<f64>,
+}
+
+impl ListView {
+    /// `AbstractSelectionList.getRowWidth()`.
+    pub const ROW_WIDTH: i32 = 220;
+
+    pub fn new(top: i32, bottom: i32, item_height: i32, rows: Vec<ListRow>) -> Self {
+        Self { top, bottom, item_height, scroll: 0.0, rows, scrolling: None }
+    }
+
+    /// `getRowLeft()`.
+    pub fn row_left(&self, width: i32) -> i32 {
+        width / 2 - Self::ROW_WIDTH / 2 + 2
+    }
+
+    /// `getRowTop(i)`.
+    pub fn row_top(&self, i: usize) -> i32 {
+        self.top + 4 - self.scroll as i32 + i as i32 * self.item_height
+    }
+
+    /// `getMaxPosition()`.
+    pub fn max_position(&self) -> i32 {
+        self.rows.len() as i32 * self.item_height
+    }
+
+    /// `getMaxScroll()`.
+    pub fn max_scroll(&self) -> f64 {
+        f64::from((self.max_position() - (self.bottom - self.top - 4)).max(0))
+    }
+
+    /// `getScrollbarPosition()`.
+    pub fn scrollbar_x(width: i32) -> i32 {
+        width / 2 + 124
+    }
+
+    /// Whether row `i` is drawn: Guess: a row only partly inside the list is left out, as
+    /// Starling draws the list without `enableScissor`.
+    pub fn shown(&self, i: usize) -> bool {
+        let top = self.row_top(i);
+        top >= self.top && top + self.item_height <= self.bottom
+    }
+
+    /// `getEntryAtPosition(x, y)`.
+    pub fn row_at(&self, width: i32, x: f64, y: f64) -> Option<usize> {
+        let half = f64::from(Self::ROW_WIDTH / 2);
+        let mid = f64::from(width / 2);
+        if x < mid - half || x > mid + half || y < f64::from(self.top) || y >= f64::from(self.bottom) {
+            return None;
+        }
+        let at = (y - f64::from(self.top) + self.scroll - 4.0).floor() as i32;
+        if at < 0 {
+            return None;
+        }
+        let i = (at / self.item_height) as usize;
+        (i < self.rows.len() && self.shown(i)).then_some(i)
+    }
+
+    fn clamp(&mut self) {
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    /// `updateScrollingState`: a press on the scroll bar starts dragging it. True if it did.
+    pub fn press_scrollbar(&mut self, width: i32, x: f64, y: f64) -> bool {
+        let bar = f64::from(Self::scrollbar_x(width));
+        if x >= bar && x < bar + 6.0 && self.max_scroll() > 0.0 {
+            self.scrolling = Some(y);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `mouseDragged` while the scroll bar is held.
+    pub fn drag(&mut self, y: f64) -> bool {
+        let Some(last) = self.scrolling else { return false };
+        let (top, bottom) = (f64::from(self.top), f64::from(self.bottom));
+        if y < top {
+            self.scroll = 0.0;
+        } else if y > bottom {
+            self.scroll = self.max_scroll();
+        } else {
+            let height = bottom - top;
+            let content = f64::from(self.max_position()).max(1.0);
+            let bar = (height * height / content).clamp(32.0, height - 8.0);
+            let step = (self.max_scroll() / (height - bar)).max(1.0);
+            self.scroll += (y - last) * step;
+        }
+        self.clamp();
+        self.scrolling = Some(y);
+        true
+    }
+
+    /// `mouseReleased`.
+    pub fn release(&mut self) {
+        self.scrolling = None;
+    }
 }
 
 /// A button or slider of the screen.
@@ -82,6 +213,19 @@ pub struct GuiVROptionsBase {
     pub is_confirm: bool,
     pub width: i32,
     pub height: i32,
+    /// `visibleList`.
+    pub list: Option<ListView>,
+    /// Lines a screen draws itself (`render`'s `drawCenteredString`): text, its centre's x, y
+    /// and colour (RGB).
+    pub texts: Vec<(String, i32, i32, u32)>,
+    /// `GuiQuickCommandsList`'s text boxes (`txt.getValue()`), kept across `init`.
+    pub fields: Vec<String>,
+    /// The text box with the focus.
+    pub focused_field: Option<usize>,
+    /// `GuiRadialConfiguration.isShift`: the alternate set is shown.
+    pub radial_shift: bool,
+    /// `GuiRadialConfiguration.selectedIndex` while `isselectmode`.
+    pub radial_select: Option<usize>,
 }
 
 impl GuiVROptionsBase {
@@ -97,7 +241,33 @@ impl GuiVROptionsBase {
             is_confirm: false,
             width: 0,
             height: 0,
+            list: None,
+            texts: Vec::new(),
+            fields: Vec::new(),
+            focused_field: None,
+            radial_shift: false,
+            radial_select: None,
         }
+    }
+
+    /// `addRenderableWidget(new Button(x, y, w, h, message, press))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_button(&mut self, x: i32, y: i32, width: i32, height: i32, message: String, press: Press) {
+        self.widgets.push(Widget {
+            id: self.widgets.len(),
+            option: None,
+            x,
+            y,
+            width,
+            height,
+            message,
+            title: String::new(),
+            active: true,
+            visible: true,
+            kind: WidgetKind::Button,
+            press,
+            custom_handler: None,
+        });
     }
 
     /// `clearWidgets()`.

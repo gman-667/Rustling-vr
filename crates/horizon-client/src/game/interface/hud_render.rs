@@ -21,7 +21,14 @@ pub(super) fn block_outline_drawn(
     can_build: bool,
     panorama: bool,
 ) -> bool {
-    !hide_gui && !entity_targeted && can_build && !panorama
+    !hide_gui
+        && !entity_targeted
+        && can_build
+        && !panorama
+        // Starling VR: Vivecraft's `renderBlockOutlineMode` NEVER, or the teleport aiming,
+        // hides it (`xr_bridge::ViewOptions.block_outline`; WITH_HUD is the F1 rule above).
+        && (!horizon_client_render::xr_bridge::active()
+            || horizon_client_render::xr_bridge::view_options().block_outline)
 }
 
 /// Blocks whose class implements `GameMasterBlock`: the command blocks, structure

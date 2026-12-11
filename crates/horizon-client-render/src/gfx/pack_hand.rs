@@ -46,6 +46,22 @@ pub fn projection(hud_fov: f32, aspect: f32, far: f32) -> Mat4 {
         * Mat4::perspective_rh_gl(hud_fov.to_radians(), aspect, 0.05, far)
 }
 
+/// Starling VR: a headset eye's hand projection: the eye's own asymmetric lens (`PackEye`'s
+/// reversed-Z wgpu `projection`) in GL's conventions, depth -1..1 from 0.05 to `far`, the same
+/// as the pack's `gbufferProjection` for that eye. Guess: not scaled by `MC_HAND_DEPTH`: the
+/// hands are in the room at their true depth, as Vivecraft draws them (in front of the world
+/// only where they are).
+pub fn headset_projection(projection: Mat4, far: f32) -> Mat4 {
+    let near = 0.05f32;
+    let p = projection;
+    Mat4::from_cols(
+        glam::Vec4::new(p.x_axis.x, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, p.y_axis.y, 0.0, 0.0),
+        glam::Vec4::new(p.z_axis.x, p.z_axis.y, (far + near) / (near - far), -1.0),
+        glam::Vec4::new(0.0, 0.0, 2.0 * far * near / (near - far), 0.0),
+    )
+}
+
 /// The hand's vertices (also read at set 1 for normals and tangents), its uniform and quad
 /// indices.
 pub struct PackHand {

@@ -581,7 +581,7 @@ impl Game<'_> {
             t0: lens(0),
             t1: lens(1),
             cam: frame.room_pre.hmd,
-            world_scale: 1.0,
+            world_scale: super::fnr_vivecraft_xr::vivecraft_world_scale(),
         };
         let alive = w.is_alive();
         let views = [(0, main), (1, off)].map(|(c, item)| {
@@ -602,6 +602,23 @@ impl Game<'_> {
             })
         });
         *TELESCOPE.lock().unwrap_or_else(PoisonError::into_inner) = views;
+        // The renderer's copy (its SCOPER / SCOPEL views): each lens with its controller's pose
+        // in the same room, so it follows the controller the eyes see.
+        horizon_client_render::xr_bridge::set_scopes([0, 1].map(|c| {
+            let view = views[c]?;
+            let controller = frame.room_pre.get_controller(c);
+            Some(horizon_client_render::xr_bridge::Scope {
+                left: (c == 1) != settings.reverse_hands,
+                main_hand: c == 0,
+                lens: (view.lens.rotation.to_array(), view.lens.position.to_array()),
+                controller: (
+                    controller.rotation.to_array(),
+                    (controller.position - lift).to_array(),
+                ),
+                view_percent: view.view_percent,
+                fov_degrees: view.fov_degrees,
+            })
+        }));
     }
 
     /// Not in VR or no world: nothing ridden is tracked, no scope shows.
@@ -615,5 +632,6 @@ impl Game<'_> {
             state.row.reset();
         }
         *TELESCOPE.lock().unwrap_or_else(PoisonError::into_inner) = [None, None];
+        horizon_client_render::xr_bridge::set_scopes([None, None]);
     }
 }

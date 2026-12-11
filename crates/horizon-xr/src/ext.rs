@@ -48,8 +48,10 @@ pub struct Frame {
     pub standing: bool,
     /// The room's spot under the player; None before the first frame placed it.
     pub anchor: Option<[f32; 3]>,
-    /// The snap turns so far: the game's yaw the room's -z faces, in degrees.
+    /// The turns so far: the game's yaw the room's -z faces, in degrees.
     pub yaw: f32,
+    /// The last layout's `Layout::world_scale` (1 without a mod): a room metre in blocks.
+    pub world_scale: f32,
     /// Counts the frames, so a reader can tell a new one.
     pub frame: u64,
     /// A screen is open over the world (or there is no world).
@@ -57,8 +59,79 @@ pub struct Frame {
     /// The GUI's picture, in pixels, and its height / width.
     pub pixels: [u32; 2],
     pub aspect: f32,
-    /// The body crouches (the headset is low).
+    /// The body crouches (the headset is low). Always false with a mod set: Starling VR's own
+    /// jump/sneak detector (`body.rs`) is off then, as the mod has its own trackers.
     pub sneaking: bool,
+    /// No world is up: the title screens, shown on the menus' window in the room (Vivecraft's
+    /// `isInMenuRoom`). The poses are the same room's.
+    pub in_menu_room: bool,
+    /// The kind of screen open, as the game last said ([`set_screen`]).
+    pub screen: ScreenKind,
+    /// With a screen open over a block's container: the block's bottom middle in the room
+    /// (from the game's [`set_screen`], in the room's metres).
+    pub target_block: Option<[f32; 3]>,
+    /// The play area's width (x) and depth (z) in metres, where the runtime knows it (STAGE's
+    /// bounds rectangle).
+    pub play_area: Option<[f32; 2]>,
+}
+
+/// What kind of screen the game has open, for a mod that places screens by their kind
+/// (Vivecraft's `GuiHandler.onScreenChanged`). The game says it with [`set_screen`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenKind {
+    /// Any other screen (or none known).
+    #[default]
+    Other,
+    /// The chat.
+    Chat,
+    /// A book or a sign being written.
+    TextEdit,
+    /// The end credits.
+    Credits,
+    /// A block's container or workstation (chest, furnace, crafting table, anvil, ...) whose
+    /// block is under the crosshair.
+    Container,
+}
+
+/// The screen open and, for a `Container`, its block: its bottom middle from the game's
+/// camera, in the game's axes and blocks.
+static SCREEN: Mutex<(ScreenKind, Option<[f32; 3]>)> = Mutex::new((ScreenKind::Other, None));
+
+/// The game says which kind of screen is open (call it each frame, or on each screen change):
+/// `block` is a `Container`'s block, its bottom middle (`x + 0.5, y, z + 0.5`) less the game's
+/// camera position, in blocks.
+pub fn set_screen(kind: ScreenKind, block: Option<[f32; 3]>) {
+    *SCREEN.lock().unwrap_or_else(PoisonError::into_inner) = (kind, block);
+}
+
+/// The last [`set_screen`].
+pub(crate) fn screen() -> (ScreenKind, Option<[f32; 3]>) {
+    *SCREEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Which way the left stick walks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Steer {
+    /// Where the left controller points (Starling VR's own, Vivecraft's `CONTROLLER` move).
+    #[default]
+    LeftHand,
+    RightHand,
+    /// Where the head looks.
+    Head,
+}
+
+/// The room around the title screens: a box of `size` (x, z) by `height` metres, its floor at
+/// room y `floor`, centred on the room's middle and tiled with dirt (Vivecraft's
+/// `renderJrbuddasAwesomeMainMenuRoomNew`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MenuRoom {
+    pub size: [f32; 2],
+    pub height: f32,
+    pub floor: f32,
+    /// Texture tiles a metre.
+    pub tiles_per_metre: f32,
+    /// The colour the dirt is multiplied by (and over black).
+    pub shade: f32,
 }
 
 /// A quad in the room, facing its +z.
@@ -82,12 +155,46 @@ pub struct Layout {
     /// after `HudBatch::xr_radial_from`.
     pub overlay: Option<Quad>,
     /// Degrees to add to the headset's turn (the world's yaw around the player), as a snap turn
-    /// does: Vivecraft's `VehicleTracker` turning the view with a boat or minecart.
+    /// does: Vivecraft's `VehicleTracker` turning the view with a boat or minecart, or its
+    /// `rotateLeft`/`rotateRight` key actions (the radial menu's).
     pub turn: f32,
+    /// How the right stick turns in a world (Vivecraft's `vivecraft.key.rotateAxis` and its
+    /// `worldRotationIncrement`): `Some(degrees)` snaps by that much each time the stick tips
+    /// past half way, `Some(0.0)` turns smoothly (10° a game tick at full tilt). None: Starling
+    /// VR's own 45° snap.
+    pub turn_increment: Option<f32>,
+    /// The game's blocks to a room metre (Vivecraft's `worldScale`); 0 (or less) reads as 1.
+    pub world_scale: f32,
+    /// The height in the room (y, in the space of `Frame`'s poses) that the game's camera stands
+    /// for: with Vivecraft, the player's feet are the room's floor (`VRPlayer.roomOrigin` at
+    /// `player.getY() + getRoomYOffsetFromPose()`), so this is the camera's height over the feet
+    /// over `world_scale`. None: Starling VR keeps the camera near the head's own height.
+    pub camera_y: Option<f32>,
+    /// The room is a seated one (Vivecraft's `seated`): the LOCAL space, the head where it was
+    /// re-centred at 1.62 m (`MCVR.resetPosition`'s `originOffset`), instead of STAGE.
+    pub seated: bool,
+    /// Which way the left stick walks.
+    pub steer: Steer,
+    /// Around the title screens' window: a room (Vivecraft's), else Starling VR's panorama.
+    pub menu_room: Option<MenuRoom>,
+}
+
+impl Layout {
+    /// `world_scale`, 1 when unset.
+    pub fn scale(&self) -> f32 {
+        if self.world_scale.is_finite() && self.world_scale > 0.0 {
+            self.world_scale
+        } else {
+            1.0
+        }
+    }
 }
 
 /// A VR mod. Every method runs on the render thread, once a frame, in this order: `begin`,
-/// `buttons`, `gui_cursor` (only with a screen open), `overlay_up`, `layout`.
+/// `buttons`, `gui_cursor` (only with a screen open), `overlay_up`, `layout`. On the title
+/// screens (`Frame::in_menu_room`, no world drawn in stereo) it is `begin`, `layout`, then
+/// `buttons` and `overlay_up`: the layout's `gui` is the menus' window there (the controllers'
+/// laser points at it, no `gui_cursor`).
 pub trait Extension: Send {
     /// The frame starts (the poses read before the controllers' buttons).
     fn begin(&mut self, _frame: &Frame) {}

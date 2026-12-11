@@ -3,13 +3,115 @@
 //! screens in the order they were opened (each screen's `lastScreen`).
 
 use crate::gui::framework::gui_vr_options_base::{
-    GuiVROptionsBase, Press, Widget, WidgetKind,
+    GuiVROptionsBase, ListRow, ListView, Press, Widget, WidgetKind,
 };
 use crate::gui::framework::vr_option_layout::{Position, VROptionEntry, VROptionLayout};
 use crate::settings::lang::Lang;
 use crate::settings::vr_options::VrOptions;
 use crate::settings::vr_settings::{ChatNotifications, MirrorMode};
 use crate::settings::VRSettings;
+
+/// A key mapping as `GuiRadialItemsList` and `GuiRadialConfiguration` show it
+/// (`Options.keyMappings`, Vivecraft's own among them): its name, its category's sort place
+/// (`KeyMapping.CATEGORY_SORT_ORDER`) and label, its label (`I18n.get(name)`) and that label's
+/// width in the font.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyInfo {
+    pub name: String,
+    pub category_order: i32,
+    pub category_label: String,
+    pub label: String,
+    pub label_width: i32,
+}
+
+/// Vivecraft's own key mappings (`MCVR.getKeyBindings()`, with `GuiHandler`'s), each with its
+/// category: a vanilla one (`key.categories.*`, by its 26.3 id) or Vivecraft's
+/// (`vivecraft.key.category.*`, sorted 8, 9 and 10 after vanilla's: `initializeBindings`).
+pub const VIVECRAFT_KEYS: &[(&str, &str)] = &[
+    ("vivecraft.key.rotateLeft", "movement"),
+    ("vivecraft.key.rotateRight", "movement"),
+    ("vivecraft.key.rotateAxis", "movement"),
+    ("vivecraft.key.rotateFree", "movement"),
+    ("vivecraft.key.walkabout", "movement"),
+    ("vivecraft.key.teleport", "movement"),
+    ("vivecraft.key.teleportFallback", "movement"),
+    ("vivecraft.key.freeMoveRotate", "movement"),
+    ("vivecraft.key.freeMoveStrafe", "movement"),
+    ("vivecraft.key.toggleMovement", "movement"),
+    ("vivecraft.key.quickTorch", "gameplay"),
+    ("vivecraft.key.hotbarNext", "inventory"),
+    ("vivecraft.key.hotbarPrev", "inventory"),
+    ("vivecraft.key.hotbarScroll", "inventory"),
+    ("vivecraft.key.hotbarSwipeX", "inventory"),
+    ("vivecraft.key.hotbarSwipeY", "inventory"),
+    ("vivecraft.key.ingameMenuButton", "ui"),
+    ("vivecraft.key.radialMenu", "ui"),
+    ("vivecraft.key.vrInteract", "gameplay"),
+    ("vivecraft.key.swapMirrorView", "misc"),
+    ("vivecraft.key.exportWorld", "misc"),
+    ("vivecraft.key.toggleKeyboard", "ui"),
+    ("vivecraft.key.moveThirdPersonCam", "misc"),
+    ("vivecraft.key.togglePlayerList", "multiplayer"),
+    ("vivecraft.key.toggleHandheldCam", "misc"),
+    ("vivecraft.key.quickHandheldCam", "misc"),
+    ("vivecraft.key.trackpadTouch", "misc"),
+    ("vivecraft.key.guiLeftClick", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiRightClick", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiMiddleClick", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiShift", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiCtrl", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiAlt", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiScrollUp", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiScrollDown", "vivecraft.key.category.gui"),
+    ("vivecraft.key.guiScrollAxis", "vivecraft.key.category.gui"),
+    ("vivecraft.key.keyboardClick", "vivecraft.key.category.keyboard"),
+    ("vivecraft.key.keyboardShift", "vivecraft.key.category.keyboard"),
+    ("vivecraft.key.climbeyGrab", "vivecraft.key.category.climbey"),
+    ("vivecraft.key.climbeyJump", "vivecraft.key.category.climbey"),
+];
+
+/// `KeyMapping.CATEGORY_SORT_ORDER` of Vivecraft's own categories (`initializeBindings`), after
+/// the game's.
+pub fn vivecraft_category_order(category: &str) -> Option<i32> {
+    match category {
+        "vivecraft.key.category.gui" => Some(108),
+        "vivecraft.key.category.climbey" => Some(109),
+        "vivecraft.key.category.keyboard" => Some(110),
+        _ => None,
+    }
+}
+
+/// The game's key mappings, set by the game before the VR Settings open
+/// ([`set_key_mappings`]).
+static KEYS: std::sync::Mutex<Vec<KeyInfo>> = std::sync::Mutex::new(Vec::new());
+
+/// The key mappings `GuiRadialItemsList` lists (`Options.keyMappings`), from the game.
+pub fn set_key_mappings(keys: Vec<KeyInfo>) {
+    *KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
+}
+
+fn key_mappings() -> Vec<KeyInfo> {
+    KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// `GuiRadialItemsList.buildList()`: `Arrays.sort(keyMappings)` (`KeyMapping.compareTo`: by
+/// category order, then by label), a category row before each category's first mapping.
+fn radial_items_list(keys: &[KeyInfo]) -> Vec<ListRow> {
+    let mut keys = keys.to_vec();
+    keys.sort_by(|a, b| {
+        a.category_order.cmp(&b.category_order).then_with(|| a.label.cmp(&b.label))
+    });
+    let mut rows = Vec::new();
+    let mut last: Option<i32> = None;
+    for k in keys {
+        if last != Some(k.category_order) {
+            last = Some(k.category_order);
+            rows.push(ListRow::Category(k.category_label.clone()));
+        }
+        rows.push(ListRow::Mapping { name: k.name, label: k.label });
+    }
+    rows
+}
 
 /// The screens (`Class<? extends Screen>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,23 +531,78 @@ impl ScreenId {
                 ];
             }
             ScreenId::RadialConfiguration => {
-                // The radial items' editor comes with RadialHandler; for now its mode option.
                 gui.vr_title = "vivecraft.options.screen.radialmenu".into();
-                let options = [VROptionLayout::option(
-                    O::RADIAL_MODE_HOLD,
-                    None,
-                    Position::PosLeft,
-                    0.0,
-                    true,
-                    None,
-                )];
-                gui.init_layouts(&options, true, s, lang);
-                gui.add_default_buttons(lang);
+                gui.clear_widgets();
+                gui.texts.clear();
+                let (w, h) = (gui.width, gui.height);
+                if gui.radial_select.is_some() {
+                    gui.add_button(w / 2 - 155, h - 25, 150, 20, lang.get("gui.cancel"), Press::RadialCancel);
+                    gui.add_button(w / 2 - 155, 25, 150, 20, lang.get("vivecraft.gui.clear"), Press::RadialClear);
+                    let scroll = gui.list.as_ref().map_or(0.0, |l| l.scroll);
+                    let mut list = ListView::new(63, h - 32, 20, radial_items_list(&key_mappings()));
+                    list.scroll = scroll.min(list.max_scroll());
+                    gui.list = Some(list);
+                    gui.draw_default_buttons = false;
+                } else {
+                    gui.list = None;
+                    gui.draw_default_buttons = true;
+                    let set = if gui.radial_shift {
+                        "vivecraft.gui.radialmenu.mainset"
+                    } else {
+                        "vivecraft.gui.radialmenu.alternateset"
+                    };
+                    gui.add_button(w / 2 + 2, 30, 150, 20, lang.get(set), Press::RadialSet);
+                    let options = [VROptionLayout::option(
+                        O::RADIAL_MODE_HOLD,
+                        None,
+                        Position::PosLeft,
+                        0.0,
+                        true,
+                        None,
+                    )];
+                    gui.init_layouts(&options, false, s, lang);
+                    let arr = if gui.radial_shift { &s.vr_radial_items_alt } else { &s.vr_radial_items };
+                    let keys = key_mappings();
+                    let (cx, cy) = (w / 2, h / 2);
+                    // 8 buttons at least 120 wide around the middle, 48 apart up and down.
+                    let l = 48;
+                    for (k, name) in arr.iter().enumerate() {
+                        let key = keys.iter().find(|m| m.name.eq_ignore_ascii_case(name));
+                        let label = key.map(|m| m.label.clone()).unwrap_or_default();
+                        let i2 = key.map_or(0, |m| m.label_width).max(120);
+                        let (j2, k2) = match k {
+                            0 => (0, -l),
+                            1 => (i2 / 2 + 8, -l / 2),
+                            2 => (i2 / 2 + 32, 0),
+                            3 => (i2 / 2 + 8, l / 2),
+                            4 => (0, l),
+                            5 => (-i2 / 2 - 8, l / 2),
+                            6 => (-i2 / 2 - 32, 0),
+                            _ => (-i2 / 2 - 8, -l / 2),
+                        };
+                        gui.add_button(cx + j2 - i2 / 2, cy + k2, i2, 20, label, Press::RadialSlot(k));
+                    }
+                    gui.add_default_buttons(lang);
+                    // render(): the hints under the buttons (5635925, 13777015).
+                    gui.texts.push((lang.get("vivecraft.messages.radialmenubind.1"), w / 2, h - 50, 0x55_FF55));
+                }
+                if gui.radial_shift {
+                    gui.texts.push((lang.get("vivecraft.messages.radialmenubind.2"), w / 2, h - 36, 0xD2_3877));
+                }
             }
             ScreenId::QuickCommandEditor => {
-                // The twelve commands' text boxes come with the keyboard (KeyboardHandler).
                 gui.vr_title = "vivecraft.options.screen.quickcommands".into();
                 gui.clear_widgets();
+                // GuiQuickCommandsList: the twelve commands, each a text box with its X.
+                if gui.fields.len() != s.vr_quick_commands.len() {
+                    gui.fields = s.vr_quick_commands.to_vec();
+                }
+                let h = gui.height;
+                let scroll = gui.list.as_ref().map_or(0.0, |l| l.scroll);
+                let rows = (0..gui.fields.len()).map(ListRow::Command).collect();
+                let mut list = ListView::new(32, h - 32, 20, rows);
+                list.scroll = scroll.min(list.max_scroll());
+                gui.list = Some(list);
                 gui.add_default_buttons(lang);
             }
         }
@@ -459,6 +616,11 @@ impl ScreenId {
             ScreenId::RenderOpticsSettings => settings.mono_fov = 70.0,
             ScreenId::QuickCommandEditor => {
                 settings.vr_quick_commands = VRSettings::default().vr_quick_commands;
+            }
+            ScreenId::RadialConfiguration => {
+                let defaults = VRSettings::default();
+                settings.vr_radial_items = defaults.vr_radial_items;
+                settings.vr_radial_items_alt = defaults.vr_radial_items_alt;
             }
             _ => {}
         }
@@ -522,8 +684,29 @@ impl SettingsGui {
         }
     }
 
-    /// Back (`btnDone`, Escape): the screen before, or out of the VR Settings.
-    pub fn back(&mut self) -> Outcome {
+    /// Back (`btnDone`, Escape): the screen's `onDoneClicked()` (which may keep it open), then
+    /// the screen before, or out of the VR Settings.
+    pub fn back(&mut self, settings: &mut VRSettings) -> Outcome {
+        if let Some(screen) = self.stack.last_mut() {
+            match screen.id {
+                // GuiRadialConfiguration.onDoneClicked: out of the binding list only.
+                ScreenId::RadialConfiguration if screen.radial_select.is_some() => {
+                    screen.radial_select = None;
+                    screen.list = None;
+                    screen.reinit = true;
+                    return Outcome::Changed;
+                }
+                // GuiQuickCommandEditor.onDoneClicked: the text boxes into vrQuickCommands.
+                ScreenId::QuickCommandEditor => {
+                    for (i, text) in screen.fields.iter().enumerate() {
+                        if let Some(c) = settings.vr_quick_commands.get_mut(i) {
+                            c.clone_from(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         self.stack.pop();
         self.dragging = None;
         if let Some(screen) = self.stack.last_mut() {
@@ -544,7 +727,11 @@ impl SettingsGui {
         lang: &Lang,
     ) -> Outcome {
         let Some(screen) = self.stack.last_mut() else { return Outcome::Nothing };
-        let Some(index) = screen.widget_at(x, y) else { return Outcome::Nothing };
+        let Some(index) = screen.widget_at(x, y) else {
+            return if button == 0 { self.list_clicked(x, y, settings) } else { Outcome::Nothing };
+        };
+        // EditBox.mouseClicked: a press off the text box takes its focus.
+        screen.focused_field = None;
         if button != 0 {
             // actionPerformedRightClick: nothing on these screens.
             return Outcome::Nothing;
@@ -605,9 +792,31 @@ impl SettingsGui {
                 let handler = *handler;
                 self.handle(handler, settings, lang, width, height).1
             }
-            Press::Done => self.back(),
+            Press::Done => self.back(settings),
+            Press::RadialSlot(i) => {
+                screen.radial_select = Some(*i);
+                screen.reinit = true;
+                Outcome::Changed
+            }
+            Press::RadialSet => {
+                screen.radial_shift = !screen.radial_shift;
+                screen.reinit = true;
+                Outcome::Changed
+            }
+            Press::RadialCancel => {
+                screen.radial_select = None;
+                screen.list = None;
+                screen.reinit = true;
+                Outcome::Changed
+            }
+            Press::RadialClear => Self::set_radial_key(screen, None, settings),
             Press::Defaults => {
                 id.load_defaults(screen, settings);
+                if id == ScreenId::QuickCommandEditor {
+                    // The text boxes show the defaults again.
+                    screen.fields.clear();
+                    screen.focused_field = None;
+                }
                 if id == ScreenId::MainVRSettings {
                     // MCVR.seatedRot = 0, clearOffset().
                     settings.world_rotation = 0.0;
@@ -671,8 +880,98 @@ impl SettingsGui {
         }
     }
 
-    /// `mouseDragged`: the slider being dragged follows the pointer.
-    pub fn mouse_dragged(&mut self, x: f64, settings: &mut VRSettings, lang: &Lang) -> Outcome {
+    /// `GuiRadialConfiguration.setKey(key)`: binding `name` (None: nothing) on the button being
+    /// set, into `vrRadialItems` (or `vrRadialItemsAlt`), and out of the binding list.
+    fn set_radial_key(
+        screen: &mut GuiVROptionsBase,
+        name: Option<&str>,
+        settings: &mut VRSettings,
+    ) -> Outcome {
+        let Some(i) = screen.radial_select.take() else { return Outcome::Nothing };
+        let arr = if screen.radial_shift {
+            &mut settings.vr_radial_items_alt
+        } else {
+            &mut settings.vr_radial_items
+        };
+        if let Some(slot) = arr.get_mut(i) {
+            *slot = name.unwrap_or_default().to_owned();
+        }
+        screen.reinit = true;
+        screen.list = None;
+        Outcome::Changed
+    }
+
+    /// `visibleList.mouseClicked`: the scroll bar, a binding of `GuiRadialItemsList`, or a
+    /// quick command's text box or X.
+    fn list_clicked(&mut self, x: f64, y: f64, settings: &mut VRSettings) -> Outcome {
+        let Some(screen) = self.stack.last_mut() else { return Outcome::Nothing };
+        screen.focused_field = None;
+        let width = screen.width;
+        let Some(list) = screen.list.as_mut() else { return Outcome::Nothing };
+        if list.press_scrollbar(width, x, y) {
+            return Outcome::Nothing;
+        }
+        let Some(row) = list.row_at(width, x, y) else { return Outcome::Nothing };
+        let (left, top) = (f64::from(list.row_left(width)), f64::from(list.row_top(row)));
+        match list.rows[row].clone() {
+            ListRow::Mapping { name, .. } => Self::set_radial_key(screen, Some(&name), settings),
+            ListRow::Command(i) => {
+                // CommandEntry: the X (18 by 18 at the box's right, 2 apart) empties the box and
+                // focuses it; a press on the box focuses it.
+                let on_x = x >= left + 202.0 && x < left + 220.0 && y >= top && y < top + 18.0;
+                if on_x {
+                    if let Some(text) = screen.fields.get_mut(i) {
+                        text.clear();
+                    }
+                    screen.focused_field = Some(i);
+                    return Outcome::Nothing;
+                }
+                if x >= left && x < left + 200.0 && y >= top && y < top + 20.0 {
+                    screen.focused_field = Some(i);
+                }
+                Outcome::Nothing
+            }
+            ListRow::Category(_) => Outcome::Nothing,
+        }
+    }
+
+    /// Whether a text box has the focus (the VR keyboard types into it).
+    pub fn text_focused(&self) -> bool {
+        self.stack.last().is_some_and(|s| s.focused_field.is_some())
+    }
+
+    /// `EditBox.charTyped` on the focused text box: the text at its end (Guess: Starling's box
+    /// keeps its caret at the end). `EditBox`'s default limit is 32 characters.
+    pub fn type_text(&mut self, text: &str) {
+        let Some(screen) = self.stack.last_mut() else { return };
+        let Some(i) = screen.focused_field else { return };
+        let Some(field) = screen.fields.get_mut(i) else { return };
+        for c in text.chars() {
+            // SharedConstants.isAllowedChatCharacter.
+            if c == '\u{a7}' || c < ' ' || c == '\u{7f}' || field.chars().count() >= 32 {
+                continue;
+            }
+            field.push(c);
+        }
+    }
+
+    /// `EditBox.keyPressed` Backspace on the focused text box. True if a box took it.
+    pub fn backspace(&mut self) -> bool {
+        let Some(screen) = self.stack.last_mut() else { return false };
+        let Some(i) = screen.focused_field else { return false };
+        if let Some(field) = screen.fields.get_mut(i) {
+            field.pop();
+        }
+        true
+    }
+
+    /// `mouseDragged`: the slider being dragged follows the pointer, or the list's scroll bar.
+    pub fn mouse_dragged(&mut self, x: f64, y: f64, settings: &mut VRSettings, lang: &Lang) -> Outcome {
+        if let Some(list) = self.stack.last_mut().and_then(|s| s.list.as_mut())
+            && list.drag(y)
+        {
+            return Outcome::Nothing;
+        }
         let (Some(index), Some(screen)) = (self.dragging, self.stack.last_mut()) else {
             return Outcome::Nothing;
         };
@@ -682,6 +981,9 @@ impl SettingsGui {
 
     /// `mouseReleased`.
     pub fn mouse_released(&mut self) {
+        if let Some(list) = self.stack.last_mut().and_then(|s| s.list.as_mut()) {
+            list.release();
+        }
         if let (Some(index), Some(screen)) = (self.dragging.take(), self.stack.last_mut())
             && let Some(Widget { kind: WidgetKind::Slider { dragging, .. }, .. }) =
                 screen.widgets.get_mut(index)
@@ -750,7 +1052,7 @@ mod tests {
         gui.mouse_clicked(f64::from(lock.x + 2), f64::from(lock.y + 2), 0, &mut settings, &lang);
         assert_eq!(settings.vr_hud_lock_mode, crate::settings::vr_settings::HUDLock::Hand);
         gui.update(&settings, &lang);
-        assert_eq!(gui.back(), Outcome::Changed);
-        assert_eq!(gui.back(), Outcome::Close);
+        assert_eq!(gui.back(&mut settings), Outcome::Changed);
+        assert_eq!(gui.back(&mut settings), Outcome::Close);
     }
 }

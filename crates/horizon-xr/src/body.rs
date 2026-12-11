@@ -1,6 +1,10 @@
 //! The body's own motions, as Vivecraft reads them from the headset: a real jump jumps
 //! (`JumpTracker`: the head rising fast above standing height) and a real crouch sneaks
 //! (`SneakTracker`: the head below standing height by `sneakThreshold`).
+//!
+//! Only without a VR mod (`ext`): with one set (Vivecraft, which runs its own ported trackers
+//! on the game's side) lib.rs leaves this off and `body_motion` stays at rest, so only one
+//! detector is live.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

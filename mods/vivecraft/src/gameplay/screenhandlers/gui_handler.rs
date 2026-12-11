@@ -226,7 +226,10 @@ impl GuiHandler {
             {
                 let d0 = (block - hmd).length();
                 self.gui_scale = d0.sqrt();
-                let pos = block + Vec3::new(0.0, 1.1 + 0.5 * self.gui_scale / 2.0, 0.0);
+                // `world_to_room_pos` of a point that many blocks over the block: room metres
+                // are `worldScale` blocks.
+                let ws = if settings.world_scale > 0.0 { settings.world_scale } else { 1.0 };
+                let pos = block + Vec3::new(0.0, (1.1 + 0.5 * self.gui_scale / 2.0) / ws, 0.0);
                 self.gui_pos_room = Some(pos);
                 self.gui_rotation_room = Some(facing(pos - hmd));
             } else {

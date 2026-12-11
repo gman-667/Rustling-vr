@@ -100,12 +100,17 @@ impl Game<'_> {
     /// The radial menu's and the keyboard's frame: their bindings, then the one showing's
     /// picture at the end of `batch`.
     pub(in crate::game) fn draw_vivecraft_radial(&mut self, batch: &mut HudBatch, size: [u32; 2]) {
+        // World haptics, chat notifications, the pause menu's buttons and the touched hotbar
+        // slot (events.rs), before the overlay's picture.
+        self.vivecraft_events_frame(batch);
         // What the keyboard reads of the game before the lock: a text field with focus, the
         // kind of field, a click on one (`mc.screen`, `EditBox.isFocused`).
         let screen_open = !(self.screen == Screen::Playing
             && !self.screen_over_playing()
             && self.title.is_none());
-        let focused = self.text_field_focused();
+        // The VR Settings' text boxes (the quick commands) too.
+        let focused = self.text_field_focused()
+            || super::fnr_vivecraft_settings_page::vivecraft_settings_text_focused();
         let context = self.text_context();
         let mouse_down = self.physical_buttons.contains(&MouseButton::Left);
         let mut guard = RADIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -415,9 +420,21 @@ impl Game<'_> {
     fn vivecraft_keyboard_events(&mut self, events: Vec<KeyboardEvent>) {
         for event in events {
             match event {
+                // A text box of the VR Settings (GuiQuickCommandsList) takes the typing.
+                KeyboardEvent::TypeChar(c)
+                    if super::fnr_vivecraft_settings_page::vivecraft_settings_text_focused() =>
+                {
+                    super::fnr_vivecraft_settings_page::vivecraft_settings_type(Some(c.to_string()));
+                }
                 KeyboardEvent::TypeChar(c) => self.ime_commit(&c.to_string()),
                 KeyboardEvent::PressKey(key) => {
                     let Some(key) = glfw_key(key) else { continue };
+                    if key == KeyCode::Backspace
+                        && super::fnr_vivecraft_settings_page::vivecraft_settings_text_focused()
+                    {
+                        super::fnr_vivecraft_settings_page::vivecraft_settings_type(None);
+                        continue;
+                    }
                     if key == KeyCode::ControlLeft {
                         self.physical_keys.insert(key);
                         continue;
@@ -465,11 +482,39 @@ impl Game<'_> {
     }
 
     /// `VRInputAction.pressBinding(); unpressBinding(2)` for the binding `name`: a vanilla key
-    /// binding is clicked; of Vivecraft's own, the keyboard's toggle.
+    /// binding is clicked; Vivecraft's own do what `MCVR.processBindings` does on their click.
     fn vivecraft_press_binding(&mut self, name: &str) {
-        if name.eq_ignore_ascii_case("vivecraft.key.toggleKeyboard") {
-            TOGGLE_KEYBOARD.store(true, Ordering::Relaxed);
-            return;
+        let key = name.to_ascii_lowercase();
+        match key.as_str() {
+            "vivecraft.key.togglekeyboard" => {
+                TOGGLE_KEYBOARD.store(true, Ordering::Relaxed);
+                return;
+            }
+            // keyRotateLeft / keyRotateRight: `worldRotation += / -= worldRotationIncrement`.
+            "vivecraft.key.rotateleft" => {
+                super::fnr_vivecraft_xr::vivecraft_rotate(true);
+                return;
+            }
+            "vivecraft.key.rotateright" => {
+                super::fnr_vivecraft_xr::vivecraft_rotate(false);
+                return;
+            }
+            // keyTogglePlayerList: `gui.showPlayerList = !showPlayerList`.
+            "vivecraft.key.toggleplayerlist" => {
+                self.vivecraft_toggle_player_list();
+                return;
+            }
+            "vivecraft.key.quicktorch" => {
+                self.vivecraft_quick_torch();
+                return;
+            }
+            // keyToggleHandheldCam / keyQuickHandheldCam: CameraTracker (the handheld camera)
+            // is not ported, so they do nothing.
+            "vivecraft.key.togglehandheldcam" | "vivecraft.key.quickhandheldcam" => {
+                log::info!("Vivecraft: radial menu: {name}: the handheld camera is not ported");
+                return;
+            }
+            _ => {}
         }
         if name.starts_with("vivecraft.") {
             log::info!("Vivecraft: radial menu: {name} is not hooked up yet");
@@ -478,5 +523,29 @@ impl Game<'_> {
         if let Err(e) = self.click_mapping(name) {
             log::warn!("Vivecraft: radial menu: {name}: {e:?}");
         }
+    }
+
+    /// `keyQuickTorch` (`MCVR.processBindings`): the first torch of the hotbar (a `BlockItem`
+    /// of a `TorchBlock`) is selected, used where the main hand points (`startUseItem`), and the
+    /// slot selected before is selected again.
+    fn vivecraft_quick_torch(&mut self) {
+        // TorchBlock's items: the torches and the redstone torch (RedstoneTorchBlock extends it).
+        const TORCHES: [&str; 4] = [
+            "minecraft:torch",
+            "minecraft:soul_torch",
+            "minecraft:copper_torch",
+            "minecraft:redstone_torch",
+        ];
+        if self.player.is_none() || self.screen != Screen::Playing {
+            return;
+        }
+        let slot = (0..9).find(|&j| {
+            self.inventory[j].as_ref().is_some_and(|s| TORCHES.contains(&&*s.item))
+        });
+        let Some(slot) = slot else { return };
+        let previous = self.selected;
+        self.selected = slot;
+        self.remote_use(mod_api::InteractionAttempt::Press);
+        self.selected = previous;
     }
 }

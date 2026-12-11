@@ -52,6 +52,17 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Vivecraft's `vivecraft.key.guiShift` (the left grip on a menu, oculus_defaults.json's
+/// `/actions/gui`): Shift is held for the menu's clicks (`GuiHandler` presses GLFW key 340).
+static GUI_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shift is held on the menus by the controllers (Vivecraft's `guiShift`: the left grip), for
+/// shift-clicks. A pointer modifier, not a pad button: the game ORs it into its Shift state
+/// (`has_shift_down`) as it does the touch screen's latched Shift. False in a world.
+pub fn gui_shift() -> bool {
+    GUI_SHIFT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The controllers as a pad, once the headset has read them.
 pub fn pad() -> Option<XrPad> {
     shared().pad.clone()
@@ -248,6 +259,8 @@ pub(crate) struct Controls {
     left_down: bool,
     right_down: bool,
     middle_down: bool,
+    /// The right stick's wheel on menus: the notch it is on, and when it last scrolled.
+    wheel: (i8, Option<std::time::Instant>),
     triggers: [bool; 2],
     squeezes: [bool; 2],
 }
@@ -332,6 +345,7 @@ impl Controls {
             left_down: false,
             right_down: false,
             middle_down: false,
+            wheel: (0, None),
             triggers: [false; 2],
             squeezes: [false; 2],
         })
@@ -528,6 +542,31 @@ impl Controls {
             self.middle_down = middle_click;
             events.push(Pointer::Middle(middle_click));
         }
+        // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`, `scroll_mode`
+        // discrete): a line as it tips, then one every 150 ms while it stays tipped. Guess: the
+        // 0.6 tip and the 150 ms repeat (SteamVR's discrete scroll has its own). A pointer
+        // event (the mouse wheel), never the pad's axes, so the game's pad navigation stays
+        // off the menus.
+        let notch = if world {
+            0
+        } else if stick[1][1] > 0.6 {
+            1
+        } else if stick[1][1] < -0.6 {
+            -1
+        } else {
+            0
+        };
+        let now = std::time::Instant::now();
+        if notch == 0 {
+            self.wheel = (0, None);
+        } else if notch != self.wheel.0
+            || self.wheel.1.is_some_and(|t| now.duration_since(t).as_millis() >= 150)
+        {
+            self.wheel = (notch, Some(now));
+            events.push(Pointer::Wheel(f32::from(notch)));
+        }
+        // `vivecraft.key.guiShift`: the left grip holds Shift on a menu ([`gui_shift`]).
+        GUI_SHIFT.store(!world && self.squeezes[0], std::sync::atomic::Ordering::Relaxed);
         // The pad: the in-game layout only (the menus are the pointer's).
         let grip = |hand: usize| self.squeezes[hand];
         let (axes, buttons) = if world {
@@ -555,8 +594,11 @@ impl Controls {
             ];
             (axes, buttons)
         } else {
-            // Menus are controlled only by the laser and the right trigger's pointer click.
-            // Don't also send either stick, buttons or grips through gamepad navigation.
+            // Menus are controlled only by the pointer: the laser, the right trigger's click,
+            // A's right click, the right grip's middle click, the right stick's wheel and the
+            // left grip's Shift (Vivecraft's `/actions/gui`). Don't also send either stick,
+            // buttons or grips through gamepad navigation (ChatGPT's fix: the game's pad
+            // navigation took the menu pointer away from the laser).
             let buttons = Vec::new();
             (Axes::default(), buttons)
         };

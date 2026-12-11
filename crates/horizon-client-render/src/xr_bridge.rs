@@ -63,6 +63,222 @@ pub struct GuiPanel {
     pub cursor: Option<[f32; 2]>,
 }
 
+/// Starling VR: a spyglass held up to an eye (Vivecraft's `TelescopeTracker.isViewing`, its
+/// SCOPER / SCOPEL render passes). The renderer draws the world from its lens into a picture of
+/// its own and shows that on the spyglass in the hand (`ItemInHandRenderer`'s Telescope type,
+/// `GameRenderer.DrawScopeFB`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scope {
+    /// Held in the left controller (else the right).
+    pub left: bool,
+    /// Held in the main hand (Vivecraft's `mainHand`: which side of the spyglass the lens is).
+    pub main_hand: bool,
+    /// The scope's camera (`VRData.t0` / `t1`): its orientation (x, y, z, w) and place, in any
+    /// room frame, the one `controller` is in; it looks down its -z.
+    pub lens: ([f32; 4], [f32; 3]),
+    /// The holding controller's pose (its aim pose, as `Eye::hands`) in the same frame at the
+    /// same moment: the lens is put where it is from the controller the eyes see.
+    pub controller: ([f32; 4], [f32; 3]),
+    /// `TelescopeTracker.viewPercent`: how bright the lens shows the picture, 0 to 1.
+    pub view_percent: f32,
+    /// The scope camera's vertical (and horizontal: the picture is square) field of view.
+    pub fov_degrees: f32,
+}
+
+static SCOPES: Mutex<[Option<Scope>; 2]> = Mutex::new([None, None]);
+
+/// The spyglasses held up to an eye now, at most one a hand (a VR mod sets them each tick;
+/// `[None, None]`: none).
+pub fn set_scopes(scopes: [Option<Scope>; 2]) {
+    *SCOPES.lock().unwrap_or_else(|e| e.into_inner()) = scopes;
+}
+
+/// What `set_scopes` last set.
+pub(crate) fn scopes() -> [Option<Scope>; 2] {
+    *SCOPES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starling VR: when a pointer element shows (Vivecraft's `VRSettings.RenderPointerElement`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerMode {
+    #[default]
+    Always,
+    /// Only while the HUD is shown (not with F1).
+    WithHud,
+    Never,
+}
+
+/// Starling VR: a VR mod's choices for what the game draws in each eye around the aim ray and
+/// the player (Vivecraft's VR Settings and the trackers' state, `GameRenderer`'s VR parts). Until
+/// a mod sets them (`set_view_options`) the game uses `default()`: Vivecraft's defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewOptions {
+    /// `renderInGameCrosshairMode`: the crosshair where the main controller's ray ends.
+    pub crosshair: PointerMode,
+    /// The mod hides the crosshair now (Vivecraft's `shouldRenderCrosshair`: the keyboard, the
+    /// radial menu, a notched arrow, the teleport aiming, a hand on a ladder or an interactable,
+    /// a world scale over 15).
+    pub crosshair_hidden: bool,
+    /// `crosshairScale`.
+    pub crosshair_scale: f32,
+    /// `crosshairScalesWithDistance`.
+    pub crosshair_scales_with_distance: bool,
+    /// `useCrosshairOcclusion`: the world hides the crosshair behind it.
+    pub crosshair_occluded: bool,
+    /// `renderBlockOutlineMode` and the teleport aiming (`shouldRenderBlockOutline`): false hides
+    /// the block outline. `WithHud` is the game's own F1 rule.
+    pub block_outline: bool,
+    /// `vrShowBlueCircleBuddy`: the shadow under the player's feet (`renderVrShadow`).
+    pub shadow: bool,
+    /// `hudOcclusion`: the world hides the HUD and the shadow behind it (`shouldOccludeGui`).
+    pub hud_occlusion: bool,
+    /// The VR keyboard or the radial menu is up (`KeyboardHandler.Showing`,
+    /// `RadialHandler.isShowing`).
+    pub overlay_up: bool,
+    /// Each hand (0 left, 1 right) shows the menu hand, a pointer box, instead of its arm and
+    /// item for the mod's own reasons (the keyboard; the main hand on the hotbar with
+    /// `vrTouchHotbar`). The game adds an open screen.
+    pub menu_hands: [bool; 2],
+    /// Each hand's (0 left, 1 right) weapon is in a block (`SwingTracker.lastWeaponSolid`).
+    pub weapon_in_block: [bool; 2],
+    /// `vrPlayer.worldScale`.
+    pub world_scale: f32,
+    /// `useFOVReduction` while free move is on: the comfort vignette.
+    pub fov_reduction: Option<FovReduction>,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            crosshair: PointerMode::Always,
+            crosshair_hidden: false,
+            crosshair_scale: 1.0,
+            crosshair_scales_with_distance: false,
+            crosshair_occluded: true,
+            block_outline: true,
+            shadow: true,
+            hud_occlusion: true,
+            overlay_up: false,
+            menu_hands: [false; 2],
+            weapon_in_block: [false; 2],
+            world_scale: 1.0,
+            fov_reduction: None,
+        }
+    }
+}
+
+/// Starling VR: Vivecraft's comfort vignette (`Minecraft`'s FOV reduction, `fovreduction.fsh`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FovReduction {
+    /// `fovReductionMin`: the smallest radius it closes to.
+    pub min: f32,
+    /// `fovRedutioncOffset`: how far each eye's circle sits toward the nose.
+    pub offset: f32,
+    /// The player is moving (`player.zza` or `xxa` not 0).
+    pub moving: bool,
+}
+
+static VIEW_OPTIONS: Mutex<Option<ViewOptions>> = Mutex::new(None);
+
+/// A VR mod's view options (None: the defaults again).
+pub fn set_view_options(options: Option<ViewOptions>) {
+    *VIEW_OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = options;
+}
+
+/// What `set_view_options` last set, or the defaults.
+pub fn view_options() -> ViewOptions {
+    VIEW_OPTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_default()
+}
+
+/// Starling VR: a quad the eyes draw in the world, after it and before the hands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    /// Its corners in the world (blocks), in order around it.
+    pub corners: [[f64; 3]; 4],
+    /// Each corner's place in the GUI atlas, or None for a plain colour.
+    pub uv: Option<[[f32; 2]; 4]>,
+    /// Its colour, multiplying the texture (RGBA, 0 to 1).
+    pub color: [f32; 4],
+    /// Drawn as Vivecraft's crosshair: `ONE_MINUS_DST_COLOR, ZERO` (inverting what is behind),
+    /// texels under alpha 0.1 cut out. Else blended by its alpha.
+    pub invert: bool,
+    /// Hidden behind the world where it is closer (else drawn over everything).
+    pub occluded: bool,
+}
+
+/// Starling VR: what the game asks each eye to draw this frame, besides the world.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewMarks {
+    /// The crosshair at the aim ray's end (`renderCrosshairAtDepth`).
+    pub crosshair: Option<Mark>,
+    /// The shadow under the feet (`renderVrShadow`).
+    pub shadow: Option<Mark>,
+    /// The view-blocking blocks around the camera, for the eyes' blackout (`renderFaceInBlock`).
+    pub blockers: Option<Blockers>,
+    /// The comfort vignette's options this frame.
+    pub fov_reduction: Option<FovReduction>,
+}
+
+/// Which of the 5×5×5 blocks around `origin` (its middle) block the view
+/// (`BlockState.isViewBlocking`), one bit each: `x + 5 * (y + 5 * z)`, from `origin - 2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blockers {
+    pub origin: [i32; 3],
+    pub bits: u128,
+}
+
+impl Blockers {
+    /// Half the size of the blocks it holds.
+    pub const RADIUS: i32 = 2;
+
+    /// The bit of block `pos`, if it is among them.
+    pub fn bit(&self, pos: [i32; 3]) -> Option<u32> {
+        let side = 2 * Self::RADIUS + 1;
+        let d: [i32; 3] = std::array::from_fn(|i| pos[i] - self.origin[i] + Self::RADIUS);
+        d.iter()
+            .all(|&v| (0..side).contains(&v))
+            .then(|| (d[0] + side * (d[1] + side * d[2])) as u32)
+    }
+
+    /// Whether a view-blocking block is within `margin` of `point` (world blocks), as
+    /// `ItemInHandRenderer.getNearOpaqueBlock(point, margin)`. Blocks outside the grid count as
+    /// clear.
+    pub fn near(&self, point: [f64; 3], margin: f64) -> bool {
+        let lo: [i32; 3] = std::array::from_fn(|i| (point[i] - margin).floor() as i32);
+        let hi: [i32; 3] = std::array::from_fn(|i| (point[i] + margin).floor() as i32);
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    if self.bit([x, y, z]).is_some_and(|b| self.bits >> b & 1 == 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+static VIEW_MARKS: Mutex<ViewMarks> = Mutex::new(ViewMarks {
+    crosshair: None,
+    shadow: None,
+    blockers: None,
+    fov_reduction: None,
+});
+
+/// The game's marks for the eyes of the frame it is building.
+pub fn set_view_marks(marks: ViewMarks) {
+    *VIEW_MARKS.lock().unwrap_or_else(|e| e.into_inner()) = marks;
+}
+
+/// What `set_view_marks` last set.
+pub(crate) fn view_marks() -> ViewMarks {
+    *VIEW_MARKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What takes the frames: horizon-xr's OpenXR session.
 pub trait XrFrames: Send {
     /// Whether this frame is drawn once per eye (the player is in the world, no screen open):

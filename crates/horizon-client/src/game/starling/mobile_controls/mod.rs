@@ -157,6 +157,7 @@ impl Game<'_> {
             || self.mobile.ui.modifier_latched(KeyCode::ShiftLeft)
             || self.mobile.custom_keys.contains(&KeyCode::ShiftLeft)
             || self.mobile.custom_keys.contains(&KeyCode::ShiftRight)
+            || vr_gui_shift()
     }
     pub(in crate::game) fn mobile_control_down(&self) -> bool {
         self.mobile.ui.modifier_latched(KeyCode::ControlLeft)
@@ -2322,5 +2323,17 @@ fn note_hub_layout(side: &'static str, scale: f32, insets: [f32; 4], width: f32,
     if last[slot].as_deref() != Some(line.as_str()) {
         log::info!("Horizon: touch hub {side}: {line}");
         last[slot] = Some(line);
+    }
+}
+
+/// Starling VR: the left grip held on a menu is Shift (Vivecraft's `guiShift`), for shift-clicks.
+fn vr_gui_shift() -> bool {
+    #[cfg(feature = "xr")]
+    {
+        horizon_xr::gui_shift()
+    }
+    #[cfg(not(feature = "xr"))]
+    {
+        false
     }
 }

@@ -288,8 +288,8 @@ impl Game<'_> {
         let anchor = poses.anchor.unwrap_or(hmd.position);
         // The room's -z faces the game's yaw: Vivecraft's world rotation is pi - yaw.
         let rotation_radians = std::f32::consts::PI - poses.yaw.to_radians();
-        // Guess: VRSettings' world scale, as Vivecraft; the VR layer itself draws at 1.
-        let world_scale = settings.world_scale;
+        // `vrPlayer.worldScale`, as the VR layer draws the room (xr.rs).
+        let world_scale = super::fnr_vivecraft_xr::world_scale(settings);
         let origin = eye - tracker::y_rot(anchor * world_scale, rotation_radians);
         let mut data = VRData {
             hmd,

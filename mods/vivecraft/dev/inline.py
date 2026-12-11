@@ -21,10 +21,13 @@ TOUCHED = [
     "crates/horizon-client/src/game.rs",
     "crates/horizon-client/src/game/network/remote/mod.rs",
     "crates/horizon-client/src/game/interface/player_hooks.rs",
+    "crates/horizon-client/src/game/interface/pad/mod.rs",
+    "crates/horizon-client/src/game/interface/level_sounds.rs",
 ]
 # The mixins of horizon-mod.toml, as the tool leaves them: after this line, this.
 AFTER = {
     "hud": ("crates/horizon-client/src/game.rs", "        self.draw_imports(&mut batch);\n",
+            "        self.vivecraft_publish_screen();\n"
             "        self.draw_vivecraft_radial(&mut batch, size);\n"),
     "tick": ("crates/horizon-client/src/game/network/remote/mod.rs", "        self.sync_player_body();\n",
              "        self.vivecraft_trackers_tick();\n"),
@@ -35,7 +38,30 @@ AFTER = {
             "        self.draw_vivecraft_teleport_arc(&mut world_geometry, title);\n"),
     # RETURN, written as a return at the top: the same look.
     "look": ("crates/horizon-client/src/game.rs", "    fn interaction_rotation(&self) -> (f32, f32) {\n",
-             "        if let Some(look) = self.vivecraft_bow_look() {\n            return look;\n        }\n"),
+             "        if let Some(look) = self.vivecraft_look() {\n            return look;\n        }\n"),
+    # RETURN, written as a return at the top (Some only with reverseHands).
+    "aim": ("crates/horizon-client/src/game.rs", "    fn xr_aim(&self) -> Option<([f64; 3], [f64; 3])> {\n",
+            "        if let Some(aim) = self.vivecraft_main_aim() {\n            return aim;\n        }\n"),
+    "face": ("crates/horizon-client/src/game/interface/pad/mod.rs",
+             "    pub(super) fn pad_look(&mut self, seconds: f32) {\n",
+             "        if self.vivecraft_face_look() {\n            return;\n        }\n"),
+    # RETURN on mod_movement_keys, written at its one caller.
+    "move": ("crates/horizon-client/src/game/network/remote/mod.rs",
+             "        let keys = self.mod_movement_keys(keys);\n",
+             "        let keys = self.vivecraft_movement_keys(keys);\n"),
+    "pad": ("crates/horizon-client/src/game/interface/pad/mod.rs",
+            "            PadState::default()\n        };\n",
+            "        let hardware = self.vivecraft_reversed_pad(hardware);\n"),
+    "pause": ("crates/horizon-client/src/game/interface/player_hooks.rs", "pub(crate) fn register() {\n",
+              "    crate::game::fnr_vivecraft_pause::register();\n"),
+    "level_event": ("crates/horizon-client/src/game.rs", "        self.lan_record_events(&events);\n",
+                    "        self.vivecraft_level_events(&events);\n"),
+    "level_sound": ("crates/horizon-client/src/game/interface/level_sounds.rs",
+                    "    pub(super) fn play_client_level_sound(&mut self, mut sound: LevelSound<'_>, seed: i64) {\n",
+                    "        self.vivecraft_level_sound(sound.name, sound.at);\n"),
+    "local_sound": ("crates/horizon-client/src/game/interface/level_sounds.rs",
+                    "    pub(super) fn play_client_local_sound(&mut self, sound: LevelSound<'_>) {\n",
+                    "        self.vivecraft_level_sound(sound.name, sound.at);\n"),
 }
 
 

@@ -188,6 +188,8 @@ impl Game<'_> {
     pub(super) fn hand_geometry(&mut self, alpha: f64) -> (Vec<Vertex>, Vec<(u32, i32)>) {
         let mut out = Vec::new();
         let mut runs = Vec::new();
+        // Starling VR: the eyes' crosshair, shadow and blackout for this frame (`xr_view`).
+        self.xr_view_publish(alpha);
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person; freecam has
         // no player-view hand.
@@ -280,6 +282,14 @@ impl Game<'_> {
                 }
                 None => to_world,
             };
+            // Vivecraft's menu hand: with a screen open (or the mod's keyboard, the hotbar) the
+            // controller shows a pointer box instead of its arm and item (`renderMainMenuHand`).
+            if let Some(left) = xr_left
+                && self.xr_menu_hand(left)
+            {
+                self.xr_menu_hand_box(to_world, &mut out);
+                continue;
+            }
             let vr_swing = xr_hand::swing(attack);
             let snapshot = if mod_api::__private::listened(mod_api::HookId::RenderHand) {
                 item.as_ref()
@@ -331,7 +341,11 @@ impl Game<'_> {
             // Vivecraft's renderArmWithItem: each controller's arm, with or without an item.
             if xr && !self.own_invisible() {
                 let m = to_world * vr_swing * xr_hand::arm(left, slim);
+                let from = out.len();
                 self.first_person_arm(left, m, packed, a, &mut out);
+                // `VRArmRenderer`: the arm fades as `getItemFade(player, ItemStack.EMPTY)`.
+                let fade = self.xr_hand_fade(hand == Hand::Main, None);
+                Self::xr_fade_vertices(&mut out[from..], fade);
             }
             let Some(stack) = item else {
                 if xr {
@@ -477,12 +491,24 @@ impl Game<'_> {
             } else {
                 horizon_client::cit::Hand::Main
             };
-            let state = self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
+            let mut state =
+                self.resolve_item_in_hand(&stack, context, Some(&owner), seed, cit_hand);
             // Vivecraft's applyFirstPersonItemTransforms, in the controller's frame (its block
             // items tell a 3D model from a flat one by `isGui3d`, the first layer's block light).
             if xr {
                 let kind = self.xr_item_kind(&stack, state.uses_block_light());
                 m = to_world * vr_swing * xr_hand::item(kind, hand == Hand::Main, using, ticks_used);
+                // The Telescope type draws `spyglass_in_hand` upright with no display transform
+                // (`renderModel` after `scale(0.625)`, `translate(mainHand ? -0.53 : -0.47, -0.5,
+                // -0.6)`), its eyepiece where the renderer shows the scope's view
+                // (`xr_scope::lens_quad`). Guess: the game's `spyglass_in_hand` model stands in
+                // for Vivecraft's copy, and its layers carry no local transform.
+                if kind == xr_hand::Kind::Telescope {
+                    m *= xr_hand::telescope(hand == Hand::Main);
+                    for layer in &mut state.layers {
+                        layer.matrix = glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
+                    }
+                }
             }
             // Combat feel Legacy: 1.8.9's pose for a flat item drawn with vanilla's display.
             if self.pvp_legacy_look()
@@ -508,12 +534,18 @@ impl Game<'_> {
                 eye[1].floor() as i32,
                 eye[2].floor() as i32,
             );
+            let from = out.len();
             self.submit_item_world(
                 &state,
                 m,
                 block_entity_render::vertex_light(light),
                 &mut out,
             );
+            // Vivecraft's first-person items fade (`ItemRenderer.fade`, `getItemFade`).
+            if xr {
+                let fade = self.xr_hand_fade(hand == Hand::Main, Some(&stack));
+                Self::xr_fade_vertices(&mut out[from..], fade);
+            }
         }
         // The hand has its own submit storage, which never uses improved
         // transparency (`LevelRenderer` alone calls `setUseImprovedTransparency`):
@@ -801,6 +833,13 @@ pub(super) mod xr_hand {
     /// The Map transform type, before vanilla's `renderMap` (`held_map`).
     pub(in crate::game) fn map() -> Mat4 {
         t(0.0, 0.16, -0.075) * rx(-45.0) * Mat4::from_scale(Vec3::splat(0.75))
+    }
+
+    /// `renderArmWithItem`'s Telescope model, after the item transform: `scale(0.625)`,
+    /// `translate(mainHand ? -0.53 : -0.47, -0.5, -0.6)` on the model's own 0..1 block, here
+    /// on the item's layers centred on 0 (their -0.5 taken into the offset).
+    pub(in crate::game) fn telescope(main_hand: bool) -> Mat4 {
+        Mat4::from_scale(Vec3::splat(0.625)) * t(if main_hand { -0.03 } else { 0.03 }, 0.0, -0.1)
     }
 
     /// `VivecraftItemTransformType`, as `getTransformType` picks it.

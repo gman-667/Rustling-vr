@@ -31,5 +31,7 @@ impl Game<'_> {
             super::fnr_vivecraft_hands::vivecraft_disable_swing(ticks);
         }
         self.vivecraft_hands_tick();
+        // `LocalPlayer.moveRelative`/`move`'s VR walk, just before the player moves.
+        self.vivecraft_movement_tick();
     }
 }

@@ -36,7 +36,6 @@ use mod_vivecraft::gameplay::trackers::swing_tracker::{ClimbState, Vec3History};
 use mod_vivecraft::gameplay::trackers::teleport_tracker::{
     Aabb as VrAabb, Direction as VrDirection, VRData,
 };
-use mod_vivecraft::provider::mcvr;
 use mod_vivecraft::settings::vr_settings::FreeMove;
 use mod_vivecraft::utils::math::DevicePose;
 
@@ -713,9 +712,9 @@ impl CrawlWorld for BodyWorld<'_, '_> {
     fn hmd_pivot_average_y(&self, seconds: f64) -> f64 {
         f64::from(self.hist.hmd_pivot.average_position(seconds, self.now).y)
     }
-    /// Guess: Starling shows the world at 1:1 (no `worldScale`).
+    /// `vrPlayer.worldScale`, as the VR layer draws the room (xr.rs).
     fn world_scale(&self) -> f32 {
-        1.0
+        super::fnr_vivecraft_xr::vivecraft_world_scale()
     }
 }
 
@@ -746,8 +745,10 @@ impl Game<'_> {
     pub(in crate::game) fn vivecraft_body_tick(&mut self) {
         let mut guard = BODY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = guard.get_or_insert_with(BodyState::new);
+        super::fnr_vivecraft_xr::vivecraft_publish_body(self.player.as_ref(), state.crawl.crawlsteresis);
         let settings = mod_vivecraft::settings::shared().clone();
-        let poses = mcvr::room_poses();
+        // Vivecraft's controller order (0 the main hand: the left one with `reverseHands`).
+        let poses = super::fnr_vivecraft_movement::vivecraft_room_poses(&settings);
         let now = state.start.elapsed().as_millis() as i64;
 
         // Not in VR, or no world: nothing to track, and the sneak this file held lets go.
@@ -849,7 +850,7 @@ impl Game<'_> {
         };
         // `vrdata_world_pre` for the climb tracker, which looks up blocks with it: in the world
         // (from `base`), as the VR layer draws the hands, `eye + rotY(yaw)(p - anchor)`.
-        // Guess: at the world's scale 1, as the VR layer draws it.
+        // At `worldScale`, as the VR layer draws it.
         let climb_world_pre = self.eye_position().map(|eye| {
             let b = base.as_dvec3();
             let eye = RVec3::new(
@@ -860,11 +861,12 @@ impl Game<'_> {
             // The room point at the eyes, raised as `room_pre` is. Guess: before the VR layer
             // has an anchor, the head is on it (as the VR layer does).
             let anchor = poses.anchor.map_or(hmd.position, |a| a + RVec3::Y * lift);
-            let origin = eye - turn_pose(DevicePose { position: anchor, ..hmd }, rotation).position;
+            let ws = super::fnr_vivecraft_xr::vivecraft_world_scale();
+            let origin = eye - turn_pose(DevicePose { position: anchor, ..hmd }, rotation).position * ws;
             let at = |pose: DevicePose| {
                 let turned = turn_pose(pose, rotation);
                 DevicePose {
-                    position: turned.position + origin,
+                    position: turned.position * ws + origin,
                     ..turned
                 }
             };
@@ -874,7 +876,7 @@ impl Game<'_> {
                 c1: at(controllers[1]),
                 origin,
                 rotation_radians: rotation,
-                world_scale: 1.0,
+                world_scale: ws,
             }
         });
 

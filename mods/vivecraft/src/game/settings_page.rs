@@ -11,14 +11,79 @@ use horizon_client_render::{
     text::Text,
     ui,
 };
-use mod_vivecraft::gui::framework::gui_vr_options_base::WidgetKind;
-use mod_vivecraft::gui::settings::{Outcome, SettingsGui};
+use mod_vivecraft::gui::framework::gui_vr_options_base::{ListRow, ListView, WidgetKind};
+use mod_vivecraft::gui::settings::{KeyInfo, Outcome, SettingsGui};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use mod_vivecraft::settings::lang::Lang;
 /// Vivecraft's text (`assets/vivecraft/lang/en_us.lang`).
 static LANG: LazyLock<Lang> = LazyLock::new(Lang::en_us);
 
 /// The settings file Vivecraft keeps beside `options.txt` (`optionsvr.txt`).
 pub const FILE: &str = "optionsvr.txt";
+
+/// What the VR keyboard typed for a text box of these screens (`GuiQuickCommandsList`), taken
+/// by the page's next frame: text, or a Backspace (None).
+static TYPED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+/// A text box of these screens had the focus last frame.
+static FIELD_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a text box of the VR Settings has the focus (the VR keyboard then types into it).
+pub(in crate::game) fn vivecraft_settings_text_focused() -> bool {
+    FIELD_FOCUSED.load(Ordering::Relaxed)
+}
+
+/// The VR keyboard's text (`Some`) or Backspace (`None`) for the focused text box.
+pub(in crate::game) fn vivecraft_settings_type(text: Option<String>) {
+    TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(text);
+}
+
+/// `Utils.milliTime()` for the text boxes' caret.
+fn millis() -> u128 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+/// `Options.keyMappings` as `GuiRadialItemsList` lists them: the game's own (their 26.3
+/// categories in `KeyMapping.Category` order) and Vivecraft's (`MCVR.getKeyBindings()`).
+fn key_mappings(atlas: &HudAtlas) -> Vec<KeyInfo> {
+    let categories = horizon_client::keybinds::CATEGORIES;
+    let width = |s: &str| atlas.font.width_text(&Text::literal(s)) as i32;
+    let category = |id: &str| -> (i32, String) {
+        if let Some(order) = mod_vivecraft::gui::settings::vivecraft_category_order(id) {
+            return (order, LANG.get(id));
+        }
+        match categories.iter().position(|c| *c == id) {
+            Some(i) => (i as i32, horizon_client::lang::get(&format!("key.category.minecraft.{id}"))),
+            // 1.18's `key.categories.ui`, which 26.3 has not: Guess: after the game's.
+            None => (100, "Game Interface".to_owned()),
+        }
+    };
+    let mut keys = Vec::new();
+    for (name, _, cat) in horizon_client::keybinds::all_mappings() {
+        let (category_order, category_label) = category(cat);
+        let label = horizon_client::lang::get(name);
+        keys.push(KeyInfo {
+            name: (*name).to_owned(),
+            category_order,
+            category_label,
+            label_width: width(&label),
+            label,
+        });
+    }
+    for (name, cat) in mod_vivecraft::gui::settings::VIVECRAFT_KEYS {
+        let (category_order, category_label) = category(cat);
+        let label = LANG.get(name);
+        keys.push(KeyInfo {
+            name: (*name).to_owned(),
+            category_order,
+            category_label,
+            label_width: width(&label),
+            label,
+        });
+    }
+    keys
+}
 
 /// `VRTooltipManager`: a tooltip shows once the pointer has stayed within 15 pixels for 700 ms.
 #[derive(Default)]
@@ -160,11 +225,26 @@ impl mod_page::Page for VivecraftScreen {
     }
     fn draw(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32)) {
         let screen = self;
+        if !screen.gui.is_open() {
+            mod_vivecraft::gui::settings::set_key_mappings(key_mappings(atlas));
+        }
         screen.ensure((batch.width, batch.height));
         {
             let settings = mod_vivecraft::settings::shared();
             screen.gui.update(&settings, &LANG);
         }
+        // The VR keyboard's typing since the last frame, into the focused text box.
+        let typed =
+            std::mem::take(&mut *TYPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for t in typed {
+            match t {
+                Some(text) => screen.gui.type_text(&text),
+                None => {
+                    screen.gui.backspace();
+                }
+            }
+        }
+        FIELD_FOCUSED.store(screen.gui.text_focused(), Ordering::Relaxed);
         let Some(current) = screen.gui.current() else { return };
         let w = batch.width;
         // drawCenteredString(Lang.get(vrTitle), width / 2, 15, white).
@@ -207,6 +287,21 @@ impl mod_page::Page for VivecraftScreen {
                 ),
             }
         }
+        if let Some(list) = &current.list {
+            draw_list(batch, atlas, cursor, list, current.width, &current.fields, current.focused_field);
+        }
+        for (text, cx, y, color) in &current.texts {
+            let half = w / 2.0;
+            ui::centered_text(
+                batch,
+                atlas,
+                &Text::legacy(text),
+                *cx as f32 - half,
+                *y as f32,
+                w,
+                0xFF00_0000 | color,
+            );
+        }
         let mid = (batch.height as i32) / 2;
         for (key, dy) in &current.notes {
             ui::centered_text(
@@ -225,7 +320,7 @@ impl mod_page::Page for VivecraftScreen {
         self.ensure(size);
         let mut settings = mod_vivecraft::settings::shared();
         let outcome = if drag {
-            self.gui.mouse_dragged(f64::from(at.0), &mut settings, &LANG)
+            self.gui.mouse_dragged(f64::from(at.0), f64::from(at.1), &mut settings, &LANG)
         } else {
             let button = if right { 1 } else { 0 };
             self.gui.mouse_clicked(f64::from(at.0), f64::from(at.1), button, &mut settings, &LANG)
@@ -239,10 +334,101 @@ impl mod_page::Page for VivecraftScreen {
     fn key(&mut self, key: winit::keyboard::KeyCode) -> PageOutcome {
         // keyPressed: Escape is Back (onDoneClicked, then saveOptions and the screen before).
         if key == winit::keyboard::KeyCode::Escape {
-            let outcome = self.gui.back();
+            let outcome = self.gui.back(&mut mod_vivecraft::settings::shared());
             return Self::outcome(outcome);
         }
+        // EditBox.keyPressed: Backspace in a focused text box.
+        if key == winit::keyboard::KeyCode::Backspace {
+            self.gui.backspace();
+        }
         PageOutcome::Nothing
+    }
+}
+
+/// `visibleList.render`: `GuiRadialItemsList`'s bindings under their categories, or
+/// `GuiQuickCommandsList`'s text boxes with their X, then the scroll bar.
+#[allow(clippy::too_many_arguments)]
+fn draw_list(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    cursor: (f32, f32),
+    list: &ListView,
+    width: i32,
+    fields: &[String],
+    focused: Option<usize>,
+) {
+    // Guess: the menus' list background stands in for 1.18's darkened dirt.
+    ui::list_background(batch, atlas, list.top as f32, list.bottom as f32, true);
+    let left = list.row_left(width);
+    let hovered = list.row_at(width, f64::from(cursor.0), f64::from(cursor.1));
+    for (i, row) in list.rows.iter().enumerate() {
+        if !list.shown(i) {
+            continue;
+        }
+        let top = list.row_top(i);
+        match row {
+            // CategoryEntry: centred, 6777215.
+            ListRow::Category(label) => {
+                let lw = atlas.font.width_text(&Text::literal(label.as_str()));
+                batch.text(
+                    atlas,
+                    label,
+                    (width / 2) as f32 - (lw / 2.0).floor(),
+                    (top + list.item_height - 9 - 1) as f32,
+                    0xFF67_697F,
+                    false,
+                );
+            }
+            // MappingEntry: green under the pointer.
+            ListRow::Mapping { label, .. } => {
+                let color = if hovered == Some(i) { 0xFF55_FF55 } else { 0xFFFF_FFFF };
+                batch.text(
+                    atlas,
+                    label,
+                    (width / 2 - 90 / 2) as f32,
+                    (top + list.item_height / 2 - 9 / 2) as f32,
+                    color,
+                    false,
+                );
+            }
+            // CommandEntry: the EditBox (200 by 20) and its X button.
+            ListRow::Command(j) => {
+                let (x, y) = (left as f32, top as f32);
+                let on = focused == Some(*j);
+                let sprite = if on { "widget/text_field_highlighted" } else { "widget/text_field" };
+                ui::blit_sprite(batch, atlas, sprite, x, y, 200.0, 20.0, u32::MAX);
+                let text = fields.get(*j).map_or("", String::as_str);
+                if on {
+                    ui::append_field(
+                        batch,
+                        atlas,
+                        text,
+                        (x + 4.0, y + 6.0, 192.0),
+                        (0xFFE0_E0E0, true),
+                        32,
+                        false,
+                        false,
+                        millis(),
+                    );
+                } else {
+                    batch.text(atlas, text, x + 4.0, y + 6.0, 0xFFE0_E0E0, true);
+                }
+                let bx = x + 202.0;
+                let hover = ui::hovered(cursor, bx, y, 18.0, 18.0);
+                ui::button(batch, atlas, bx, y, 18.0, 18.0, &Text::literal("X"), true, hover);
+            }
+        }
+    }
+    if list.max_scroll() > 0.0 {
+        ui::scrollbar_sprites(
+            batch,
+            atlas,
+            ListView::scrollbar_x(width) as f32,
+            list.top as f32,
+            list.bottom as f32,
+            (list.max_position() + 4) as f32,
+            list.scroll as f32,
+        );
     }
 }
 
@@ -277,4 +463,9 @@ impl horizon_hooks::settings::Store for Store {
 /// A line of Vivecraft's text.
 pub fn lang(key: &str) -> String {
     LANG.get(key)
+}
+
+/// `LangHelper.get(key, params...)`: a line of Vivecraft's text with its parameters.
+pub fn lang_format(key: &str, params: &[&str]) -> String {
+    LANG.format(key, params)
 }

@@ -661,6 +661,10 @@ pub struct PackPost {
     hand: Option<(Pass, super::pack_hand::PackHand)>,
     /// `gbuffers_hand_water` (or its fallback): the hand's translucent quads, after deferred.
     hand_water: Option<Pass>,
+    /// Starling VR: the headset eye `run` draws (`PackInputs::headset`), and the controllers'
+    /// poses its hands go onto (`set_xr_hands`, 0 left, 1 right: `xr_hand::onto_controllers`).
+    xr_eye: Option<pack_uniforms::PackEye>,
+    xr_hands: [Option<glam::Mat4>; 2],
     /// The pre-translucent copy: `depthtex1`, or `depthtex2` without a shader hand.
     depth1: bool,
     /// A program after the hand reads `depthtex2`: it is copied before the hand.
@@ -3447,6 +3451,8 @@ impl PackPost {
             weather_generation: 0,
             hand,
             hand_water,
+            xr_eye: None,
+            xr_hands: [None; 2],
             depth1,
             depth2,
             water_mask,
@@ -4560,15 +4566,26 @@ impl PackPost {
         let Some((mut pass, mut geometry)) = self.hand.take() else {
             return;
         };
-        // The hand draws through `gbufferModelView`, which holds the nausea spin the world
-        // turns with; the hand doesn't (as vanilla's), so its projection takes the spin out.
-        let unspin = frame.bob * frame.spin.inverse() * frame.bob.inverse();
-        let projection = super::pack_hand::projection(
-            frame.hand_fov_degrees,
-            size[0] as f32 / size[1].max(1) as f32,
-            frame.depth_far,
-        ) * unspin;
-        geometry.prepare(device, queue, frame.hand, frame.hand_items, projection);
+        // Starling VR (Vivecraft's renderVRHands, as gfx.rs draws them without a pack): the
+        // game built both hands in their controllers' frames (`xr_bridge::hand_space`); they are
+        // moved onto the controllers in camera-relative blocks, which `gbufferModelView` (the
+        // eye's view here) takes to the eye, and drawn through the eye's own lens.
+        if let Some(eye) = self.xr_eye {
+            let hand =
+                super::xr_hand::onto_controllers(frame.hand, frame.hand_items, self.xr_hands);
+            let projection = super::pack_hand::headset_projection(eye.projection, frame.depth_far);
+            geometry.prepare(device, queue, &hand, frame.hand_items, projection);
+        } else {
+            // The hand draws through `gbufferModelView`, which holds the nausea spin the world
+            // turns with; the hand doesn't (as vanilla's), so its projection takes the spin out.
+            let unspin = frame.bob * frame.spin.inverse() * frame.bob.inverse();
+            let projection = super::pack_hand::projection(
+                frame.hand_fov_degrees,
+                size[0] as f32 / size[1].max(1) as f32,
+                frame.depth_far,
+            ) * unspin;
+            geometry.prepare(device, queue, frame.hand, frame.hand_items, projection);
+        }
         if geometry.quads > 0 {
             let group = self.bind(device, queue, encoder, &mut pass, size);
             {
@@ -4600,6 +4617,12 @@ impl PackPost {
             self.mips_valid &= !pass.written;
         }
         self.hand = Some((pass, geometry));
+    }
+
+    /// Starling VR: the controllers' poses (0 left, 1 right; camera-relative, the game's axes)
+    /// the hands go onto in the next `run` that draws a headset eye.
+    pub fn set_xr_hands(&mut self, hands: [Option<glam::Mat4>; 2]) {
+        self.xr_hands = hands;
     }
 
     /// Whether the pack draws the first-person hand itself.
@@ -5510,6 +5533,7 @@ impl PackPost {
             .get_or_insert_with(|| super::pack_center_depth::CenterDepth::new(device))
             .collect(device);
         self.uniforms.update(frame, inputs, size);
+        self.xr_eye = inputs.headset;
         // `smooth` starts on the first frame that knows the camera's biome.
         self.custom.world_frame(inputs.biome_known);
         self.uniforms.eval_custom(&mut self.custom);

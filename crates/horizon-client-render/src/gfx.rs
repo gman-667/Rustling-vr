@@ -237,6 +237,8 @@ pub(crate) mod test_gpu;
 mod weather;
 mod world_text;
 mod xr_hand;
+mod xr_marks;
+mod xr_scope;
 use cull::occlusion_culling_requested;
 use entity_batch::EntityBatch;
 pub use entity_batch::{
@@ -1265,6 +1267,18 @@ pub struct Renderer {
     xr_gui: Option<xr_gui::XrGui>,
     xr_radial_panel: Option<crate::xr_bridge::GuiPanel>,
     xr_radial: Option<xr_gui::XrGui>,
+    /// Starling VR: the spyglasses' views and their lenses (Vivecraft's telescope framebuffers).
+    xr_scope: Option<xr_scope::XrScope>,
+    /// Starling VR: a spyglass's view is being drawn (`draw_xr_scopes`): nothing of it goes to
+    /// the headset, and no lens is drawn in it.
+    xr_scope_pass: bool,
+    /// Starling VR: stereo frames counted, for each spyglass's view every other one.
+    xr_scope_frames: u64,
+    /// Starling VR: the crosshair, shadow, blackout and vignette each eye draws (`xr_marks`),
+    /// this frame's marks from the game, and whether the eye drawn now is in a block.
+    xr_marks: Option<xr_marks::XrMarks>,
+    xr_view_marks: crate::xr_bridge::ViewMarks,
+    xr_in_block: bool,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5414,6 +5428,12 @@ impl Renderer {
             xr_gui: None,
             xr_radial_panel: None,
             xr_radial: None,
+            xr_scope: None,
+            xr_scope_pass: false,
+            xr_scope_frames: 0,
+            xr_marks: None,
+            xr_view_marks: Default::default(),
+            xr_in_block: false,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8383,8 +8403,14 @@ impl Renderer {
         let rendered = match (scaled, eyes) {
             (Some(size), _) => self.draw_scaled_frame(frame, size),
             (None, Some(eyes)) => {
-                let mut rendered = Ok(false);
+                // Vivecraft's SCOPER / SCOPEL passes come before the eyes' (its
+                // `getRenderPasses` order), so the eyes show this frame's views.
+                let mut rendered = self.draw_xr_scopes(frame, &eyes[0]).map(|()| false);
+                self.xr_view_marks = crate::xr_bridge::view_marks();
                 for (index, eye) in eyes.iter().enumerate() {
+                    if rendered.is_err() {
+                        break;
+                    }
                     crate::xr_bridge::set_eye(index);
                     self.xr_eye = Some(View::headset(eye, frame.depth_far));
                     self.xr_hands = eye.hands.map(|hand| {
@@ -8398,6 +8424,13 @@ impl Renderer {
                     self.xr_eye_index = index;
                     self.xr_panel = eye.gui;
                     self.xr_radial_panel = eye.radial;
+                    // `setupOverlayStatus`: a view-blocking block within `minClipDistance`
+                    // (0.02) of this eye (`getNearOpaqueBlock`).
+                    let at = frame.camera + glam::DVec3::from(eye.offset.map(f64::from));
+                    self.xr_in_block = self
+                        .xr_view_marks
+                        .blockers
+                        .is_some_and(|b| b.near(at.to_array(), 0.02));
                     rendered = self.draw_frame(frame, None, self.output);
                     if rendered.is_err() {
                         break;
@@ -8407,6 +8440,7 @@ impl Renderer {
                 self.xr_hands = [None; 2];
                 self.xr_panel = None;
                 self.xr_radial_panel = None;
+                self.xr_in_block = false;
                 rendered
             }
             (None, None) => self.draw_frame(frame, None, self.output),
@@ -10680,7 +10714,10 @@ impl Renderer {
             && self.hdr.is_none()
             // Frame generation draws the hand over the real and the made frame after the world.
             && fg_frames.is_none()
-            && !native_render::world_drawn_hooked();
+            && !native_render::world_drawn_hooked()
+            // Starling VR: the eye's marks (`xr_marks`) test against the world's depth before
+            // the hand pass clears it.
+            && self.xr_eye.is_none();
         if oit_on {
             let size = self
                 .world_post
@@ -12427,7 +12464,8 @@ impl Renderer {
             // Below the screen's size `final` works at the world's size too (a program reading
             // the buffers by pixel lines up), and the picture goes up sharper than a stretch.
             let upscale = self.world_post.upscales_pack();
-            // Starling VR: the pack draws from the eye being drawn.
+            // Starling VR: the pack draws from the eye being drawn, the hands on the controllers.
+            post.set_xr_hands(self.xr_hands);
             let pack_inputs = pack_uniforms::PackInputs {
                 headset: self.xr_eye.map(|eye| pack_uniforms::PackEye {
                     view: eye.view,
@@ -12518,6 +12556,7 @@ impl Renderer {
                     real: false,
                     hand_drawn: !pack_draws_hand,
                     hand_view_proj,
+                    format: self.config.format.remove_srgb_suffix(),
                 };
                 self.draw_overlay(&mut encoder, frame, &generated_view, generated, &overlay);
             }
@@ -12594,6 +12633,7 @@ impl Renderer {
             real: true,
             hand_drawn: !pack_draws_hand,
             hand_view_proj,
+            format: overlay_format,
         };
         let readback =
             self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
@@ -12662,8 +12702,10 @@ impl Renderer {
             }
             (None, _) => {}
         }
-        // Starling VR: the finished frame into the headset's view, in this encoder.
+        // Starling VR: the finished frame into the headset's view, in this encoder (a
+        // spyglass's view stays in its own picture).
         let xr_recorded = surface_frame.is_none()
+            && !self.xr_scope_pass
             && self
                 .offscreen
                 .as_ref()
@@ -12858,6 +12900,152 @@ impl Renderer {
     }
 }
 impl Renderer {
+    /// Starling VR: Vivecraft's SCOPER / SCOPEL passes (`VRPassHelper`, `VRRenderer`'s
+    /// telescope framebuffers). Each spyglass held up to an eye (`xr_bridge::scopes`) has the
+    /// world drawn from its lens (`Matrix4f.perspective(70 / 8, 1, ...)`, a square picture) into
+    /// a picture of its own, which each eye then shows on the spyglass's lens (`XrScope::draw`).
+    /// `eye`: this frame's first eye, for the controllers' poses.
+    ///
+    /// Guess (cost; the game runs near 35 fps on the Quest): each picture is drawn every other
+    /// frame (both hands' take turns), at once when it first shows. It is the eye's size (the
+    /// frame's own targets then fit it as they are, nothing is made again each frame), where
+    /// Vivecraft's is 720 x 720; its narrow view culls most of the world. The scoping hand is
+    /// left out of it as Vivecraft leaves its arm out, and the other hand too.
+    fn draw_xr_scopes(&mut self, frame: &Frame, eye: &crate::xr_bridge::Eye) -> Result<()> {
+        let scopes = crate::xr_bridge::scopes();
+        if scopes.iter().all(Option::is_none) {
+            if let Some(scope) = &mut self.xr_scope {
+                scope.clear_shown();
+                scope.drop_picture(0);
+                scope.drop_picture(1);
+            }
+            return Ok(());
+        }
+        let format = self.output.frame.overlay_format;
+        if self.xr_scope.as_ref().is_none_or(|s| s.format() != format) {
+            self.xr_scope = Some(xr_scope::XrScope::new(&self.device, format));
+        }
+        self.xr_scope_frames = self.xr_scope_frames.wrapping_add(1);
+        let hands = eye.hands.map(|hand| {
+            hand.map(|([x, y, z, w], offset)| {
+                Mat4::from_rotation_translation(
+                    glam::Quat::from_xyzw(x, y, z, w).normalize(),
+                    Vec3::from(offset),
+                )
+            })
+        });
+        let mut views: [Option<crate::xr_bridge::Eye>; 2] = [None; 2];
+        let Some(scope) = self.xr_scope.as_mut() else {
+            return Ok(());
+        };
+        scope.clear_shown();
+        for s in scopes.into_iter().flatten() {
+            let hand = usize::from(!s.left);
+            let Some(controller) = hands[hand] else { continue };
+            scope.show(hand, controller * xr_scope::lens_quad(s.main_hand), s.view_percent);
+            let (rotation, place) = xr_scope::lens_camera(&s, controller);
+            let t = (s.fov_degrees.clamp(1.0, 170.0).to_radians() * 0.5).tan();
+            views[hand] = Some(crate::xr_bridge::Eye {
+                rotation: rotation.to_array(),
+                offset: place.to_array(),
+                tangents: [-t, t, t, -t],
+                side: 0.0,
+                gui: None,
+                radial: None,
+                hands: [None; 2],
+            });
+        }
+        for (hand, view) in views.iter().enumerate() {
+            if view.is_none() {
+                scope.drop_picture(hand);
+            }
+        }
+        // A screenshot is the eyes' to take.
+        if self.screenshot.is_some() {
+            return Ok(());
+        }
+        for (hand, view) in views.into_iter().enumerate() {
+            let Some(view) = view else { continue };
+            let Some(scope) = self.xr_scope.as_mut() else {
+                break;
+            };
+            let due = (self.xr_scope_frames + hand as u64) % 2 == 0;
+            if scope.has_picture(hand) && !due {
+                continue;
+            }
+            let picture = scope.picture(&self.device, hand, &self.config);
+            let offscreen = std::mem::replace(&mut self.offscreen, Some(picture));
+            let kept = (
+                self.xr_eye,
+                self.xr_hands,
+                self.xr_eye_index,
+                self.xr_panel,
+                self.xr_radial_panel,
+            );
+            self.xr_eye = Some(View::headset(&view, frame.depth_far));
+            self.xr_hands = [None; 2];
+            // Guess: a shader pack's left-eye history takes the view's place for this frame.
+            self.xr_eye_index = 0;
+            self.xr_panel = None;
+            self.xr_radial_panel = None;
+            self.xr_scope_pass = true;
+            let drawn = self.draw_frame(frame, None, self.output);
+            self.xr_scope_pass = false;
+            self.offscreen = offscreen;
+            (
+                self.xr_eye,
+                self.xr_hands,
+                self.xr_eye_index,
+                self.xr_panel,
+                self.xr_radial_panel,
+            ) = kept;
+            let ok = matches!(drawn, Ok(true));
+            if let Some(scope) = self.xr_scope.as_mut() {
+                // A view not drawn keeps the last one shown (or none).
+                if ok || !scope.has_picture(hand) {
+                    scope.set_drawn(hand, ok);
+                }
+            }
+            drawn?;
+        }
+        Ok(())
+    }
+    /// Starling VR: the game's marks (`xr_bridge::view_marks`) in this eye: the shadow
+    /// (`renderVrShadow`, in `renderVrFast`'s second pass) and the crosshair
+    /// (`renderCrosshairAtDepth`), each tested against the world's depth when the frame has it;
+    /// then the black of `renderFaceInBlock` while the eye is in a block (the hands and the GUI
+    /// are drawn after it, as `renderFaceOverlay` draws them again).
+    fn draw_xr_marks(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        target: &wgpu::TextureView,
+        overlay: &Overlay,
+    ) {
+        let Some(eye) = self.xr_eye else { return };
+        if self.xr_marks.as_ref().is_none_or(|m| m.format() != overlay.format) {
+            self.xr_marks = Some(xr_marks::XrMarks::new(&self.device, &self.queue, overlay.format));
+        }
+        let Some(marks) = self.xr_marks.as_ref() else { return };
+        let view = self.xr_view_marks;
+        let list: Vec<crate::xr_bridge::Mark> =
+            [view.shadow, view.crosshair].into_iter().flatten().collect();
+        marks.draw_marks(
+            &self.device,
+            &self.queue,
+            encoder,
+            target,
+            overlay.world_depth.then_some(&self.depth),
+            self.hud.atlas_texture.as_ref(),
+            self.xr_eye_index,
+            eye.projection * eye.view,
+            frame.camera,
+            &list,
+        );
+        if self.xr_in_block {
+            marks.draw_black(&self.queue, encoder, target, self.xr_eye_index);
+        }
+    }
     /// Starling VR: the HUD and the open screen, drawn as on the flat window into the GUI's
     /// picture, then that on Vivecraft's quad in this eye (`GameRenderer.renderGuiLayer`).
     fn draw_xr_gui(
@@ -13041,6 +13229,11 @@ impl Renderer {
             } else {
                 hdr.keep_world(encoder, timing.as_mut());
             }
+        }
+        // Starling VR: the eye's crosshair and shadow over the world, then its black when the
+        // eye is in a block, before the hands (`renderVrFast`, then `renderFaceOverlay`).
+        if self.xr_eye.is_some() && !self.xr_scope_pass && !frame.title {
+            self.draw_xr_marks(encoder, frame, view_target, overlay);
         }
         if overlay.hand_quads > 0 {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -13322,7 +13515,32 @@ impl Renderer {
         }
         // Starling VR: the GUI goes into its own picture, and that on its quad in the room.
         if let Some(eye) = self.xr_eye {
+            // The spyglasses' lenses in the hands (`GameRenderer.DrawScopeFB`), under the GUI.
+            if !self.xr_scope_pass
+                && let Some(scope) = &self.xr_scope
+            {
+                scope.draw(
+                    &self.queue,
+                    encoder,
+                    hud_target,
+                    self.xr_eye_index,
+                    eye.projection * eye.view,
+                );
+            }
             self.draw_xr_gui(encoder, frame, hud_target, eye.projection);
+            // Vivecraft's FOV reduction goes over the finished eye (`fovreduction.fsh`).
+            if !self.xr_scope_pass
+                && let Some(marks) = self.xr_marks.as_mut()
+                && marks.format() == overlay.format
+            {
+                marks.draw_vignette(
+                    &self.queue,
+                    encoder,
+                    hud_target,
+                    self.xr_eye_index,
+                    self.xr_view_marks.fov_reduction,
+                );
+            }
             if overlay.real {
                 self.own_timing = timing;
             }
@@ -13568,6 +13786,8 @@ struct Overlay {
     hand_drawn: bool,
     /// Camera-relative world to clip space for the hand: its own field of view and the bob.
     hand_view_proj: Mat4,
+    /// The format the overlays draw onto the frame in.
+    format: wgpu::TextureFormat,
 }
 
 pub(crate) fn world_projection(fov_degrees: f32, aspect: f32, far: f32) -> Mat4 {

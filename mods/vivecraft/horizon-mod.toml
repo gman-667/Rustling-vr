@@ -66,6 +66,30 @@ file = "crates/horizon-client/src/game.rs"
 name = "fnr_vivecraft_hands"
 source = "src/game/hands.rs"
 
+[[native.module]]
+id = "view"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_view"
+source = "src/game/view.rs"
+
+[[native.module]]
+id = "movement"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_movement"
+source = "src/game/movement.rs"
+
+[[native.module]]
+id = "events"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_events"
+source = "src/game/events.rs"
+
+[[native.module]]
+id = "pause"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_pause"
+source = "src/game/pause.rs"
+
 # Where the game calls in. The game starts: Vivecraft registers (MCVR, VR Settings, optionsvr.txt).
 [[native.mixin]]
 id = "register"
@@ -112,8 +136,9 @@ bindings = [
     { name = "title", ty = "bool", value = "title" },
 ]
 
-# The look the server hears with a use (`interaction_rotation`): the bow's aim while an arrow is
-# notched (`NetworkHelper.overrideLook` with `VRPlayer.getRightClickLookOverride`).
+# The look the server hears and a use acts with (`interaction_rotation`): the bow's aim while an
+# arrow is notched (`NetworkHelper.overrideLook` with `VRPlayer.getRightClickLookOverride`), else
+# `VRPlayer.doPermanantLookOverride` (movement.rs).
 [[native.mixin]]
 id = "look"
 target = "horizon_client::game::Game<'_>::interaction_rotation"
@@ -122,4 +147,97 @@ helper = "src/mixins/look.rs"
 bindings = [
     { name = "game", ty = "&Game<'_>", value = "&*self" },
     { name = "value", ty = "(f32, f32)", value = "$value" },
+]
+
+# The crosshair ray (`xr_aim`): with `reverseHands` the left controller's (`MCVR.updateAim` aims
+# with controller 0, the main hand).
+[[native.mixin]]
+id = "aim"
+target = "horizon_client::game::Game<'_>::xr_aim"
+kind = "RETURN"
+helper = "src/mixins/aim.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "Option<([f64; 3], [f64; 3])>", value = "$value" },
+]
+
+# The player's look each frame (`pad_look`): `VRPlayer.doPermanantLookOverride` in place of the
+# headset's look.
+[[native.mixin]]
+id = "face"
+target = "horizon_client::game::pad::Game<'_>::pad_look"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/face.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
+# The local player's keys (`mod_movement_keys`): `VivecraftMovementInput.tick` on the free-move
+# stick, with auto-sprint.
+[[native.mixin]]
+id = "move"
+target = "horizon_client::game::native_hooks::movement_input::Game<'_>::mod_movement_keys"
+kind = "RETURN"
+helper = "src/mixins/move_keys.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "horizon_client::sprint::Keys", value = "$value" },
+]
+
+# The controllers' pad state (`poll_pads`): the in-game roles for `reverseHands`
+# (`oculus_defaults_reversed.json`).
+[[native.mixin]]
+id = "pad"
+target = "horizon_client::game::pad::Game<'_>::poll_pads"
+kind = "MODIFY_VARIABLE"
+variable = { name = "hardware", ordinal = 0, at = "STORE" }
+helper = "src/mixins/pad.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "PadState", value = "$value" },
+]
+
+# The game starts: Vivecraft's pause-menu buttons go on the pause menu as a page of it
+# (`PauseScreen` patch).
+[[native.mixin]]
+id = "pause"
+target = "horizon_client::game::player_hooks::register"
+kind = "HEAD"
+helper = "src/mixins/pause.rs"
+
+# The level events the client handles (`LevelRenderer.levelEvent`): Vivecraft's haptic pulses
+# near zombies at doors and anvils.
+[[native.mixin]]
+id = "level_event"
+target = "horizon_client::game::Game<'_>::process_level_events"
+kind = "AFTER_CALL"
+selector = "self.lan_record_events"
+require = 1
+helper = "src/mixins/level_event.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "events", ty = "&[horizon_world::level::LevelEvent]", value = "&events" },
+]
+
+# A level sound the client plays from the server or itself: a door, trapdoor or fence gate
+# closing near the player pulses the hand (1.18's level events 1011-1014 and 1036).
+[[native.mixin]]
+id = "level_sound"
+target = "horizon_client::game::level_sounds::Game<'_>::play_client_level_sound"
+kind = "HEAD"
+helper = "src/mixins/level_sound.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "name", ty = "&str", value = "sound.name" },
+    { name = "at", ty = "[f64; 3]", value = "sound.at" },
+]
+
+[[native.mixin]]
+id = "local_sound"
+target = "horizon_client::game::level_sounds::Game<'_>::play_client_local_sound"
+kind = "HEAD"
+helper = "src/mixins/level_sound.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "name", ty = "&str", value = "sound.name" },
+    { name = "at", ty = "[f64; 3]", value = "sound.at" },
 ]

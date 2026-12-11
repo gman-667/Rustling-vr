@@ -30,8 +30,8 @@ use openxr as xr;
 pub use backdrop::set_menu_backdrop;
 pub use body::{BodyMotion, body_motion};
 pub use input::{
-    Aim, Pointer, XrPad, hand_aim, haptic_pulse, head_look, pad, room_moved, room_offset,
-    set_world_view, take_pointer,
+    Aim, Pointer, XrPad, gui_shift, hand_aim, haptic_pulse, head_look, pad, room_moved,
+    room_offset, set_world_view, take_pointer,
 };
 
 /// A re-centre asked for ([`reset_origin`]), for the next frame.
@@ -173,8 +173,20 @@ struct Run {
     /// `local`'s kind, and where it is in that space: moved by a re-centre (`reset_origin`).
     room_kind: xr::ReferenceSpaceType,
     room_pose: xr::Posef,
-    /// `local` is STAGE: the floor at y 0 (Vivecraft's standing room).
+    /// `local` is STAGE: the floor at y 0 (Vivecraft's standing room), or a seated room.
     standing: bool,
+    /// The room is the seated one (`ext::Layout::seated`): LOCAL, the head 1.62 m over y 0.
+    seated: bool,
+    /// The last layout's `seated`, taken at the next frame's start.
+    wanted_seated: bool,
+    /// STAGE's kind was offered: the standing room.
+    stage: bool,
+    /// The play area's width and depth (STAGE's bounds), where the runtime has them.
+    play_area: Option<[f32; 2]>,
+    /// The window's size in metres (the menus' window; a VR mod's quad on the title screens).
+    panel_size: Option<[f32; 2]>,
+    /// The last layout's `ext::Layout::steer`.
+    steer: ext::Steer,
     /// Frames published to Vivecraft (`provider::mcvr::publish`).
     published: u64,
     view: xr::Space,
@@ -191,13 +203,22 @@ struct Run {
     /// The world in stereo: each eye's swapchain and the frame being drawn.
     stereo: Option<Stereo>,
     stereo_frame: Option<StereoFrame>,
-    /// The snap turns so far, in degrees: the game's yaw the headset's forward faces.
+    /// The turns so far, in degrees: the game's yaw the headset's forward faces.
     turn: f32,
+    /// The right stick is tipped (Vivecraft's `rotateAxis` pressed: an axis past 0.5).
     turn_latched: bool,
+    /// When the last frame's smooth turn was read, for its rate.
+    turned_at: Option<std::time::Instant>,
     /// The room's spot under the player, in the LOCAL space: the head's walk from it is the
-    /// roomscale move the game makes (`input::room_offset`).
+    /// roomscale move the game makes (`input::room_offset`). Its y is the room height at the
+    /// game's camera (`ext::Layout::camera_y` with a mod).
     anchor: Option<xr::Vector3f>,
+    /// The last layout's world scale (`ext::Layout::world_scale`): blocks to a room metre.
+    scale: f32,
+    /// The last layout's `ext::Layout::turn_increment`.
+    increment: Option<f32>,
     /// The body's motions: real jumps and crouches (Vivecraft's JumpTracker and SneakTracker).
+    /// Only without a VR mod: a mod (Vivecraft) runs its own trackers.
     body: body::Body,
     /// The screen's quad where it opened, when no VR mod places the GUI (`ext`).
     default_gui: Option<ext::Quad>,
@@ -259,6 +280,12 @@ impl Bridge {
             _ => xr::ReferenceSpaceType::LOCAL,
         };
         log::info!("Starling VR: room space {room_kind:?}");
+        let play_area = session
+            .reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE)
+            .ok()
+            .flatten()
+            .filter(|b| b.width > 0.0 && b.height > 0.0)
+            .map(|b| [b.width, b.height]);
         let local = session
             .create_reference_space(room_kind, xr::Posef::IDENTITY)
             .map_err(|e| format!("room space: {e}"))?;
@@ -284,13 +311,22 @@ impl Bridge {
             hands: None,
             hands_failed: false,
             standing: room_kind == xr::ReferenceSpaceType::STAGE,
+            seated: false,
+            wanted_seated: false,
+            stage: room_kind == xr::ReferenceSpaceType::STAGE,
+            play_area,
+            panel_size: None,
+            steer: ext::Steer::LeftHand,
             published: 0,
             pending: None,
             stereo: None,
             stereo_frame: None,
             turn: 0.0,
             turn_latched: false,
+            turned_at: None,
             anchor: None,
+            scale: 1.0,
+            increment: None,
             body: body::Body::default(),
             default_gui: None,
             backdrop: backdrop::Backdrop::new(o.cube),
@@ -338,8 +374,16 @@ impl Bridge {
 /// player's spot follows it; how far it may go down (crouching) and up.
 const DOWN: f32 = 0.8;
 const UP: f32 = 0.2;
-/// One snap turn, in degrees (Vivecraft's worldRotationIncrement).
+/// One snap turn without a mod's `ext::Layout::turn_increment`, in degrees (Vivecraft's
+/// default `worldRotationIncrement`).
 const SNAP: f32 = 45.0;
+/// Vivecraft's smooth turn (`worldRotationIncrement` 0): `10 * x` degrees each client tick
+/// (`MCVR.processBindings`, run from `Minecraft.tick`), 20 ticks a second.
+const SMOOTH_PER_TICK: f32 = 10.0;
+const TICKS_PER_SECOND: f32 = 20.0;
+/// The centre eye's height in a seated room (Vivecraft's `MCVR.resetPosition`: `originOffset`
+/// puts the centre eye at y 1.62).
+const SEATED_EYE: f32 = 1.62;
 
 /// The eyes' swapchains, the size of the game's picture.
 struct Stereo {
@@ -484,6 +528,17 @@ fn ray_on_quad(aim: xr::Posef, quad: &ext::Quad, pixels: [u32; 2]) -> Option<[f6
         .then(|| [f64::from(u) * f64::from(pixels[0]), f64::from(v) * f64::from(pixels[1])])
 }
 
+/// The room's turn into the game's axes: about y so its forward (-z) faces the game's yaw
+/// `turn` (yaw 0 faces +z, yaw 90 faces -x).
+fn world_turn(turn: f32) -> xr::Quaternionf {
+    let phi = std::f32::consts::PI - turn.to_radians();
+    xr::Quaternionf { x: 0.0, y: (phi * 0.5).sin(), z: 0.0, w: (phi * 0.5).cos() }
+}
+
+fn xr_pose(position: [f32; 3], rotation: [f32; 4]) -> xr::Posef {
+    xr::Posef { position: xr_vec(position), orientation: xr_quat(rotation) }
+}
+
 /// A quad `distance` ahead of the head, turned to face it about y only, `drop` metres lower.
 fn quad_ahead(head: xr::Posef, distance: f32, drop: f32, width: f32, aspect: f32) -> ext::Quad {
     let f = math::rotate(head.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
@@ -515,6 +570,7 @@ impl Run {
         self.stream.begin()?;
         let time = state.predicted_display_time;
         self.recentre(time);
+        self.apply_seated();
         // The world is up: no menus' backdrop behind it.
         self.backdrop.hide();
         // A screen over the world goes on a quad in the room, and the right hand's ray on it is
@@ -531,17 +587,33 @@ impl Run {
             )
         });
         let modded = ext::has_extension();
+        let (screen, block) = ext::screen();
+        // The container's block in the room: from the game's camera (the anchor's room point)
+        // back through the turn and the scale.
+        let target_block = block.zip(self.anchor).map(|(b, anchor)| {
+            let back = math::rotate(
+                math::conjugate(world_turn(self.turn)),
+                xr::Vector3f { x: b[0] / self.scale, y: b[1] / self.scale, z: b[2] / self.scale },
+            );
+            [anchor.x + back.x, anchor.y + back.y, anchor.z + back.z]
+        });
         let mut frame = ext::Frame {
             hmd: head_now.map(|h| ext_pose(h.pose)).unwrap_or_default(),
             controllers: ext_controllers(&self.controls.scene.hands),
             standing: self.standing,
             anchor: self.anchor.map(|a| [a.x, a.y, a.z]),
             yaw: self.turn,
+            world_scale: self.scale,
             frame: self.published,
             screen_open,
             pixels,
             aspect,
-            sneaking: body::body_motion().sneak,
+            // A mod's trackers know the body's sneak (`body` is off then).
+            sneaking: !modded && body::body_motion().sneak,
+            in_menu_room: false,
+            screen,
+            target_block: screen_open.then_some(target_block).flatten(),
+            play_area: self.play_area,
             ..ext::Frame::default()
         };
         if head_now.is_some() {
@@ -576,14 +648,34 @@ impl Run {
         ) {
             log::debug!("Starling VR: controllers: {err}");
         }
-        // The right stick snap-turns (Vivecraft's rotateLeft/Right, in-game bindings only).
-        let x = if screen_open { 0.0 } else { self.controls.right_stick[0] };
-        if !self.turn_latched && x.abs() > 0.7 {
-            self.turn = (self.turn + SNAP * x.signum()).rem_euclid(360.0);
-            self.turn_latched = true;
-        } else if x.abs() < 0.3 {
-            self.turn_latched = false;
+        // The right stick turns: Vivecraft's `vivecraft.key.rotateAxis` (oculus_defaults.json:
+        // the right joystick's position, in-game bindings only), `MCVR.processBindings`. A
+        // turn right is Vivecraft's `worldRotation -= ...`, here the game's yaw growing.
+        let [x, y] = if screen_open { [0.0, 0.0] } else { self.controls.right_stick };
+        let now = std::time::Instant::now();
+        let dt = self
+            .turned_at
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.1));
+        self.turned_at = Some(now);
+        // `VRInputAction.isButtonPressed` for a vector2: either axis past 0.5.
+        let pressed = x.abs() > 0.5 || y.abs() > 0.5;
+        match self.increment.unwrap_or(SNAP) {
+            // Smooth: `worldRotation -= 10 * x` each tick (`getAxis2DUseTracked`).
+            // Guess: spread over the frames at 20 ticks a second.
+            increment if increment == 0.0 => {
+                if x != 0.0 {
+                    self.turn = (self.turn + SMOOTH_PER_TICK * TICKS_PER_SECOND * x * dt)
+                        .rem_euclid(360.0);
+                }
+            }
+            // Snap: on the press (`consumeClick`), if x is past 0.5 (`Math.abs(f5) > 0.5F`).
+            increment => {
+                if pressed && !self.turn_latched && x.abs() > 0.5 {
+                    self.turn = (self.turn + increment * x.signum()).rem_euclid(360.0);
+                }
+            }
         }
+        self.turn_latched = pressed;
         let (flags, views) =
             self.session
                 .locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &self.local)?;
@@ -598,13 +690,7 @@ impl Run {
         }
         // The headset's LOCAL space in the game's axes: turned about y so its forward (-z)
         // faces the game's yaw `turn` (yaw 0 faces +z, yaw 90 faces -x).
-        let phi = std::f32::consts::PI - self.turn.to_radians();
-        let world = xr::Quaternionf {
-            x: 0.0,
-            y: (phi * 0.5).sin(),
-            z: 0.0,
-            w: (phi * 0.5).cos(),
-        };
+        let world = world_turn(self.turn);
         // Roomscale (Vivecraft's VRPlayer.doPlayerMoveInRoom): the anchor is the room's spot
         // under the player. The game moves the player as the head walks from it
         // (`room_offset`) and hands back how far it got (`room_moved`); what a wall stopped
@@ -614,28 +700,37 @@ impl Run {
             let tip = math::transform(pose?, xr::Vector3f { x: 0.0, y: 0.0, z: -body::TIP });
             Some([tip.x, tip.y, tip.z])
         });
-        self.body.update(h.y, tips);
+        // Starling VR's own jump/sneak/swing detector, only without a VR mod: Vivecraft runs
+        // its own JumpTracker, SneakTracker and SwingTracker on the game's side, so only one is live.
+        if modded {
+            self.body = body::Body::default();
+        } else {
+            self.body.update(h.y, tips);
+        }
         self.published += 1;
         frame.hmd = ext_pose(head.pose);
         frame.eyes = [ext_pose(views[0].pose), ext_pose(views[1].pose)];
         frame.controllers = ext_controllers(&self.controls.scene.hands);
         frame.frame = self.published;
         let mut anchor = self.anchor.unwrap_or(h);
+        // A room metre is `scale` blocks (Vivecraft's `worldScale`): the head's walk in the room
+        // moves the player that many times as far, and the game's move goes back divided.
+        let scale = self.scale;
         input::update_room(|[mx, mz]| {
             if mx != 0.0 || mz != 0.0 {
-                let back =
-                    math::rotate(math::conjugate(world), xr::Vector3f { x: mx, y: 0.0, z: mz });
+                let back = math::rotate(
+                    math::conjugate(world),
+                    xr::Vector3f { x: mx / scale, y: 0.0, z: mz / scale },
+                );
                 anchor.x += back.x;
                 anchor.z += back.z;
             }
-            anchor.y = anchor.y.clamp(h.y - UP, h.y + DOWN);
             let walked = math::rotate(
                 world,
-                xr::Vector3f { x: h.x - anchor.x, y: 0.0, z: h.z - anchor.z },
+                xr::Vector3f { x: (h.x - anchor.x) * scale, y: 0.0, z: (h.z - anchor.z) * scale },
             );
             Some([walked.x, walked.z])
         });
-        self.anchor = Some(anchor);
         // Each eye's place from the middle between them, along the head's x axis.
         let (p0, p1) = (views[0].pose.position, views[1].pose.position);
         let half = math::rotate(
@@ -656,13 +751,38 @@ impl Run {
                 Some(quad_ahead(head.pose, 1.2, 0.25, 1.0, aspect))
             },
             cursor_valid: screen_open,
-            overlay: None,
-            turn: 0.0,
+            ..ext::Layout::default()
         });
-        // The mod's turn (a vehicle's), from the next frame on, as a snap turn's.
+        // The mod's turn (a vehicle's, a radial menu's rotateLeft/Right), from the next frame
+        // on, as a snap turn's; its turning and scale, from the next frame's stick and walk.
         if layout.turn != 0.0 && layout.turn.is_finite() {
             self.turn = (self.turn + layout.turn).rem_euclid(360.0);
         }
+        self.increment = layout.turn_increment.filter(|i| i.is_finite() && *i >= 0.0);
+        self.wanted_seated = layout.seated;
+        self.steer = layout.steer;
+        self.scale = layout.scale();
+        let scale = self.scale;
+        // The room height at the game's camera: the mod's (Vivecraft: the floor at the player's
+        // feet, so the camera is as high over them as the head over the floor, times the
+        // scale), else near the head's own height: it follows the head down past `DOWN` (a
+        // crouch) and up past `UP`, so the game's eye height stays the view's.
+        anchor.y = match layout.camera_y.filter(|y| y.is_finite()) {
+            Some(y) => y,
+            None => anchor.y.clamp(h.y - UP, h.y + DOWN),
+        };
+        self.anchor = Some(anchor);
+        // A point in the room from the game's camera, in the game's axes and blocks.
+        let from_camera = |p: xr::Vector3f| {
+            math::rotate(
+                world,
+                xr::Vector3f {
+                    x: (p.x - anchor.x) * scale,
+                    y: (p.y - anchor.y) * scale,
+                    z: (p.z - anchor.z) * scale,
+                },
+            )
+        };
         let cursor = (screen_open && layout.cursor_valid)
             .then_some(self.controls.cursor())
             .flatten()
@@ -690,25 +810,13 @@ impl Run {
         let hand_poses = [0, 1].map(|i| {
             let pose = aims[i].or(grips[i])?;
             let r = math::multiply(world, pose.orientation);
-            let p = pose.position;
-            let o = math::rotate(
-                world,
-                xr::Vector3f { x: p.x - anchor.x, y: p.y - anchor.y, z: p.z - anchor.z },
-            );
+            let o = from_camera(pose.position);
             Some(([r.x, r.y, r.z, r.w], [o.x, o.y, o.z]))
         });
         let eyes = [0, 1].map(|i| {
             let view = &views[i];
             let rotation = math::multiply(world, view.pose.orientation);
-            let p = view.pose.position;
-            let offset = math::rotate(
-                world,
-                xr::Vector3f {
-                    x: p.x - anchor.x,
-                    y: p.y - anchor.y,
-                    z: p.z - anchor.z,
-                },
-            );
+            let offset = from_camera(view.pose.position);
             xr_bridge::Eye {
                 rotation: [rotation.x, rotation.y, rotation.z, rotation.w],
                 offset: [offset.x, offset.y, offset.z],
@@ -732,15 +840,7 @@ impl Run {
         // The controllers' aims in the game's axes, from the camera as the eyes are.
         let aims = self.controls.scene.hands.map(|pose| {
             let pose = pose?;
-            let p = pose.position;
-            let offset = math::rotate(
-                world,
-                xr::Vector3f {
-                    x: p.x - anchor.x,
-                    y: p.y - anchor.y,
-                    z: p.z - anchor.z,
-                },
-            );
+            let offset = from_camera(pose.position);
             let dir = math::rotate(
                 math::multiply(world, pose.orientation),
                 xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 },
@@ -751,9 +851,15 @@ impl Run {
             })
         });
         input::set_hand_aims(aims);
-        // The left stick walks where the left controller points (Vivecraft's default).
-        if let Some(left) = self.controls.scene.hands[0] {
-            let f = math::rotate(left.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
+        // The left stick walks where the left controller points (Vivecraft's default), or where
+        // the mod says (the right one, or the head).
+        let steer_pose = match self.steer {
+            ext::Steer::LeftHand => self.controls.scene.hands[0],
+            ext::Steer::RightHand => self.controls.scene.hands[1],
+            ext::Steer::Head => Some(head.pose),
+        };
+        if let Some(pose) = steer_pose {
+            let f = math::rotate(pose.orientation, xr::Vector3f { x: 0.0, y: 0.0, z: -1.0 });
             if f.x.abs() + f.z.abs() > 1e-3 {
                 let heading = |v: xr::Vector3f| (-v.x).atan2(-v.z);
                 input::steer(heading(f) - heading(forward));
@@ -765,6 +871,46 @@ impl Run {
             eye: 0,
         });
         Ok(Some(eyes))
+    }
+
+    /// Vivecraft's seated room (`ext::Layout::seated`), or back to the standing one, at a frame's
+    /// start. Vivecraft's seated mode reads the poses plus `originOffset`, which
+    /// `MCVR.resetPosition` sets so the centre eye is at (0, 1.62, 0): here the LOCAL space (the
+    /// head where the runtime last re-centred) taken 1.62 m lower. Standing it is STAGE again.
+    fn apply_seated(&mut self) {
+        if self.wanted_seated == self.seated {
+            return;
+        }
+        let (kind, pose) = if self.wanted_seated {
+            (
+                xr::ReferenceSpaceType::LOCAL,
+                xr::Posef {
+                    orientation: xr::Quaternionf::IDENTITY,
+                    position: xr::Vector3f { x: 0.0, y: -SEATED_EYE, z: 0.0 },
+                },
+            )
+        } else if self.stage {
+            (xr::ReferenceSpaceType::STAGE, xr::Posef::IDENTITY)
+        } else {
+            (xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+        };
+        match self.session.create_reference_space(kind, pose) {
+            Ok(local) => {
+                self.local = local;
+                self.room_kind = kind;
+                self.room_pose = pose;
+                self.seated = self.wanted_seated;
+                self.standing = self.seated || kind == xr::ReferenceSpaceType::STAGE;
+                self.anchor = None;
+                self.panel = None;
+                self.default_gui = None;
+                log::info!("Starling VR: {} room ({kind:?})", if self.seated { "seated" } else { "standing" });
+            }
+            Err(err) => {
+                log::warn!("Starling VR: seated room: {err}");
+                self.wanted_seated = self.seated;
+            }
+        }
     }
 
     /// A re-centre asked for (`reset_origin`): the room's space moved under the head, facing
@@ -786,7 +932,12 @@ impl Run {
         let yaw = math::yaw(head.pose.orientation);
         let under = xr::Posef {
             orientation: xr::Quaternionf { x: 0.0, y: (yaw * 0.5).sin(), z: 0.0, w: (yaw * 0.5).cos() },
-            position: xr::Vector3f { x: head.pose.position.x, y: 0.0, z: head.pose.position.z },
+            // Seated (`MCVR.resetPosition`): the head goes to 1.62 m over the room's y 0.
+            position: xr::Vector3f {
+                x: head.pose.position.x,
+                y: if self.seated { head.pose.position.y - SEATED_EYE } else { 0.0 },
+                z: head.pose.position.z,
+            },
         };
         let room_pose = math::compose(self.room_pose, under);
         match self.session.create_reference_space(self.room_kind, room_pose) {
@@ -953,6 +1104,7 @@ impl Run {
         self.stream.begin()?;
         let time = state.predicted_display_time;
         self.recentre(time);
+        self.apply_seated();
         if self.panel.is_none()
             && let Ok(head) = self.view.locate(&self.local, time)
             && head.location_flags.contains(
@@ -978,7 +1130,53 @@ impl Run {
             );
         }
         let size = image.size();
-        let panel_size = [WIDTH, WIDTH * size.height as f32 / size.width.max(1) as f32];
+        let aspect = size.height as f32 / size.width.max(1) as f32;
+        let mut panel_size = [WIDTH, WIDTH * aspect];
+        // A VR mod places the title screens' window and asks for its room around it
+        // (Vivecraft's `GuiHandler` in the menu room, `renderJrbuddasAwesomeMainMenuRoomNew`).
+        let modded = ext::has_extension();
+        if !modded {
+            self.backdrop.set_room(None);
+        }
+        if modded
+            && let Ok(head) = self.view.locate(&self.local, time)
+            && head.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+        {
+            self.published += 1;
+            let frame = ext::Frame {
+                hmd: ext_pose(head.pose),
+                eyes: [ext_pose(head.pose); 2],
+                controllers: ext_controllers(&self.controls.scene.hands),
+                standing: self.standing,
+                anchor: None,
+                yaw: self.turn,
+                world_scale: 1.0,
+                frame: self.published,
+                screen_open: true,
+                pixels: [size.width, size.height],
+                aspect,
+                sneaking: false,
+                in_menu_room: true,
+                screen: ext::screen().0,
+                target_block: None,
+                play_area: self.play_area,
+            };
+            ext::with(|e| e.begin(&frame));
+            if let Some(layout) = ext::with(|e| e.layout(&frame)).flatten() {
+                self.wanted_seated = layout.seated;
+                self.steer = layout.steer;
+                self.backdrop.set_room(layout.menu_room);
+                if let Some(quad) = layout.gui
+                    && quad.size.iter().all(|v| v.is_finite() && *v > 0.0)
+                {
+                    self.panel = Some(xr_pose(quad.position, quad.rotation));
+                    panel_size = quad.size;
+                }
+            }
+        }
+        self.panel_size = Some(panel_size);
         if let Err(err) = self.controls.update(
             &self.session,
             &self.local,
@@ -1055,14 +1253,16 @@ impl Run {
         let Some(pose) = self.panel else {
             return self.stream.end(time, blend, &[]);
         };
-        // The panorama behind the window, while the menus show.
+        // The panorama (or the menu room) behind the window, while the menus show.
         let backdrop = self.backdrop.layer(&self.local);
+        let room = self.backdrop.room_layers(&self.local);
         let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = backdrop
             .as_ref()
             // SAFETY: `backdrop` and its space and swapchain outlive the frame's end below.
             .map(|cube| unsafe { backdrop::as_layer(cube) })
             .into_iter()
             .collect();
+        layers.extend(room.iter().map(|quad| &**quad));
         let rect = xr::Rect2Di {
             offset: xr::Offset2Di { x: 0, y: 0 },
             extent: xr::Extent2Di {
@@ -1070,7 +1270,9 @@ impl Run {
                 height: window.height as i32,
             },
         };
-        let height = WIDTH * window.height as f32 / window.width.max(1) as f32;
+        let [width, height] = self
+            .panel_size
+            .unwrap_or([WIDTH, WIDTH * window.height as f32 / window.width.max(1) as f32]);
         let layer = xr::CompositionLayerQuad::new()
             .space(&self.local)
             .eye_visibility(xr::EyeVisibility::BOTH)
@@ -1080,10 +1282,7 @@ impl Run {
                     .image_rect(rect),
             )
             .pose(pose)
-            .size(xr::Extent2Df {
-                width: WIDTH,
-                height,
-            });
+            .size(xr::Extent2Df { width, height });
         let drawn = match &mut self.hands {
             Some(hands) => hands.release()?,
             None => false,

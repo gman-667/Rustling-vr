@@ -303,7 +303,8 @@ impl Game<'_> {
         // Guess: Starling has no mixed-reality capture, so no third-person camera model to
         // grab (the interact tracker's `inCamera`).
         settings.mixed_reality_render_camera_model = false;
-        let poses = mcvr::room_poses();
+        // Vivecraft's controller order (0 the main hand: the left one with `reverseHands`).
+        let poses = super::fnr_vivecraft_movement::vivecraft_room_poses(&settings);
         let buttons = mcvr::buttons();
         let disable = DISABLE_SWING.swap(0, Ordering::Relaxed);
         if disable > hands.swing.disable_swing {
@@ -326,8 +327,11 @@ impl Game<'_> {
             hands.history[c].add(room.get_controller(c).position(), now);
         }
         // `keyVRInteract`: either button of the controller (Vivecraft's Oculus bindings).
-        let interact_down =
-            [0, 1].map(|c| buttons.ingame && (buttons.trigger[c] || buttons.grip[c]));
+        // mcvr's buttons are [right, left]: controller `c`'s, swapped with `reverseHands`.
+        let interact_down = [0, 1].map(|c| {
+            let b = if settings.reverse_hands { 1 - c } else { c };
+            buttons.ingame && (buttons.trigger[b] || buttons.grip[b])
+        });
         // `mc.options.keyAttack.isDown()`.
         let attack_down = self.left;
         let mut g = VrGame {
@@ -364,13 +368,17 @@ impl Game<'_> {
         hands.interact.hotbar = -1;
         let hud_up = g.game.screen == Screen::Playing && !g.game.screen_over_playing();
         let notched = hands.bow.is_notched();
-        if hud_up
+        // `MCOpenVR.poll`: only with `vrTouchHotbar`, not seated.
+        if settings.vr_touch_hotbar
+            && !settings.seated
+            && hud_up
             && settings.vr_hud_lock_mode != HUDLock::Head
             && g.has_player()
             && hands.interact.is_active(&g, &settings, notched)
         {
             hands.interact.hotbar = hotbar_touch(&settings, &room);
         }
+        super::fnr_vivecraft_events::vivecraft_set_touched_hotbar(hands.interact.hotbar);
         if hands.interact.is_active(&g, &settings, notched) {
             hands.interact.do_process(
                 &mut g,
@@ -423,6 +431,11 @@ impl Game<'_> {
         // draws or the food is eaten. Guess: only while drawing (Vivecraft: while a bow is held
         // at all), as holding the key here would start uses of its own.
         let hold = (hands.bow.is_drawing && !settings.seated) || hands.eating.is_eating();
+        self.vivecraft_publish_view(super::fnr_vivecraft_view::HandsView {
+            weapon_solid: [0, 1].map(|c| hands.swing.last_weapon_solid(c)),
+            hotbar: hands.interact.hotbar,
+            notched: hands.bow.is_notched(),
+        });
         self.vr_hands_hold_use(hands, hold);
     }
 
@@ -464,12 +477,15 @@ impl Game<'_> {
             t0: hmd,
             t1: hmd,
             cam: hmd,
+            // `vrdata_room_pre` is at scale 1 (`VRPlayer.java:98`).
             world_scale: 1.0,
         };
         let turn = Q::from_rotation_y(std::f32::consts::PI - poses.yaw.to_radians());
         let origin = V3::new(eye[0] as f32, eye[1] as f32, eye[2] as f32);
+        // `vrPlayer.worldScale`: a room metre is that many blocks, as the VR layer draws it.
+        let scale = super::fnr_vivecraft_xr::vivecraft_world_scale();
         let w = |p: DevicePose| DevicePose {
-            position: origin + turn * (p.position - anchor),
+            position: origin + turn * (p.position - anchor) * scale,
             rotation: turn * p.rotation,
         };
         let world = VRData {
@@ -484,7 +500,7 @@ impl Game<'_> {
             t0: w(room.t0),
             t1: w(room.t1),
             cam: w(room.cam),
-            world_scale: 1.0,
+            world_scale: super::fnr_vivecraft_xr::vivecraft_world_scale(),
         };
         Some((room, world))
     }
