@@ -4,9 +4,18 @@
 //! `LevelRenderer.renderLevel`, `SwingTracker.getItemFade`'s `lastWeaponSolid`, and the FOV
 //! reduction of `Minecraft`'s eye loop), handed to the game and renderer through
 //! `xr_bridge::set_view_options`. The game draws them (`interface/xr_view.rs`, `gfx/xr_marks.rs`).
+//!
+//! Also Vivecraft's physical keyboard in the world (`GameRenderer.renderPhysicalKeyboard`,
+//! `PhysicalKeyboard.render`): its keys' boxes and labels as triangles for the eyes
+//! (`xr_bridge::set_world_triangles`), from the keyboard `radial.rs` runs.
 use super::*;
 
-use horizon_client_render::xr_bridge::{self, FovReduction, PointerMode, ViewOptions};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use horizon_client_render::xr_bridge::{
+    self, FovReduction, PointerMode, ViewOptions, WorldVertex,
+};
+use mod_vivecraft::gui::physical_keyboard::KeyboardRender;
 use mod_vivecraft::provider::mcvr;
 use mod_vivecraft::settings::vr_settings::RenderPointerElement;
 
@@ -37,7 +46,8 @@ impl Game<'_> {
         // `KeyboardHandler.Showing || RadialHandler.isShowing()`. Guess: the radial menu and the
         // keyboard share one overlay quad here (`mcvr::radial_quad`), so either counts where
         // Vivecraft asks for the keyboard alone (the menu hand).
-        let overlay_up = mcvr::radial_quad().is_some();
+        let overlay_up =
+            mcvr::radial_quad().is_some() || PHYSICAL_KEYBOARD_SHOWN.load(Ordering::Relaxed);
         let (climb, _) = super::fnr_vivecraft_body::vivecraft_climb_state();
         let aiming = super::fnr_vivecraft_teleport::vivecraft_teleport_tracker()
             .is_some_and(|t| t.is_aiming());
@@ -81,5 +91,104 @@ impl Game<'_> {
             }),
         };
         xr_bridge::set_view_options(Some(options));
+    }
+}
+
+/// The physical keyboard is drawn this frame (`KeyboardHandler.Showing` with
+/// `physicalKeyboard`): it has no overlay quad of its own.
+static PHYSICAL_KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The physical keyboard as `radial.rs` hands it over for a frame.
+pub(in crate::game) struct PhysicalKeyboardFrame {
+    /// `PhysicalKeyboard.render`'s boxes and labels, in the keyboard's space.
+    pub render: KeyboardRender,
+    /// `KeyboardHandler.Pos_room`, `Rotation_room`.
+    pub pos_room: glam::Vec3,
+    pub rotation_room: glam::Quat,
+}
+
+/// `drawBox`'s six faces, as corner picks of (min, max) per axis, in Vivecraft's vertex order.
+const BOX_FACES: [[[bool; 3]; 4]; 6] = [
+    [[false, false, false], [false, true, false], [true, true, false], [true, false, false]],
+    [[false, false, false], [true, false, false], [true, false, true], [false, false, true]],
+    [[false, false, false], [false, false, true], [false, true, true], [false, true, false]],
+    [[true, true, true], [false, true, true], [false, false, true], [true, false, true]],
+    [[true, true, true], [true, true, false], [false, true, false], [false, true, true]],
+    [[true, true, true], [true, false, true], [true, false, false], [true, true, false]],
+];
+
+impl Game<'_> {
+    /// This frame's physical keyboard for the eyes (None: none showing). `batch` lends its
+    /// font: the labels are laid out in it as `font.drawInBatch` would lay them, then taken
+    /// back out (their glyphs stay queued for the atlas).
+    pub(in crate::game) fn vivecraft_physical_keyboard_frame(
+        &self,
+        batch: &mut HudBatch,
+        keyboard: Option<PhysicalKeyboardFrame>,
+        settings: &mod_vivecraft::settings::VRSettings,
+    ) {
+        PHYSICAL_KEYBOARD_SHOWN.store(keyboard.is_some(), Ordering::Relaxed);
+        let poses = super::fnr_vivecraft_movement::vivecraft_room_poses(settings);
+        let (Some(kb), Some(hmd)) = (keyboard, poses.hmd) else {
+            xr_bridge::set_world_triangles(None);
+            return;
+        };
+        // `renderPhysicalKeyboard`: the keyboard at `room_to_world_pos(Pos_room)`, turned by
+        // `rotationY(world rotation) * Rotation_room` and scaled by `worldScale`. Here from the
+        // game's camera, as the VR layer places the eyes: a room point `p` is at
+        // `rotY(pi - yaw)((p - anchor) * scale)` from it (teleport.rs's `vrdata_world_render`).
+        let anchor = poses.anchor.unwrap_or(hmd.position);
+        let rotation = std::f32::consts::PI - poses.yaw.to_radians();
+        let scale = super::fnr_vivecraft_xr::world_scale(settings);
+        let turn = glam::Quat::from_rotation_y(rotation);
+        let to_camera = |local: glam::Vec3| -> [f32; 3] {
+            let room = kb.pos_room + kb.rotation_room * local;
+            (turn * ((room - anchor) * scale)).to_array()
+        };
+        let mut out: Vec<WorldVertex> = Vec::with_capacity(kb.render.keys.len() * 36 + 1024);
+        for key in &kb.render.keys {
+            let (lo, hi) = (key.min, key.max);
+            for face in BOX_FACES {
+                let corner = |pick: [bool; 3]| {
+                    to_camera(glam::Vec3::new(
+                        if pick[0] { hi.x } else { lo.x },
+                        if pick[1] { hi.y } else { lo.y },
+                        if pick[2] { hi.z } else { lo.z },
+                    ))
+                };
+                let c = face.map(corner);
+                for i in [0, 1, 2, 0, 2, 3] {
+                    out.push(WorldVertex {
+                        pos: c[i],
+                        uv: [0.0; 2],
+                        color: key.color,
+                        textured: 0.0,
+                    });
+                }
+            }
+        }
+        // The labels: `translate(label)`, `scale(textScale, textScale, 1)`, the font's glyphs
+        // at (0, 0) in white, no shadow, full light (the keyboard's y runs down its rows, as
+        // the font's does).
+        let atlas = &self.gui.atlas;
+        let text_scale = kb.render.text_scale;
+        let (vertices, blends) = (batch.vertices.len(), batch.blends.len());
+        for key in &kb.render.keys {
+            let from = batch.vertices.len();
+            batch.text(atlas, &key.label, 0.0, 0.0, 0xFFFF_FFFF, false);
+            for v in &batch.vertices[from..] {
+                let local = key.label_pos
+                    + glam::Vec3::new(v.pos[0] * text_scale, v.pos[1] * text_scale, 0.0);
+                out.push(WorldVertex {
+                    pos: to_camera(local),
+                    uv: v.uv,
+                    color: [1.0; 4],
+                    textured: 1.0,
+                });
+            }
+        }
+        batch.vertices.truncate(vertices);
+        batch.blends.truncate(blends);
+        xr_bridge::set_world_triangles(Some(std::sync::Arc::new(out)));
     }
 }

@@ -13014,7 +13014,8 @@ impl Renderer {
     /// (`renderVrShadow`, in `renderVrFast`'s second pass) and the crosshair
     /// (`renderCrosshairAtDepth`), each tested against the world's depth when the frame has it;
     /// then the black of `renderFaceInBlock` while the eye is in a block (the hands and the GUI
-    /// are drawn after it, as `renderFaceOverlay` draws them again).
+    /// are drawn after it, as `renderFaceOverlay` draws them again), then a VR mod's world
+    /// triangles (the physical keyboard).
     fn draw_xr_marks(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -13044,6 +13045,22 @@ impl Renderer {
         );
         if self.xr_in_block {
             marks.draw_black(&self.queue, encoder, target, self.xr_eye_index);
+        }
+        // A VR mod's triangles in the world (Vivecraft's physical keyboard), over the world and
+        // the black (`renderFaceOverlay` draws the keyboard again), under the hands.
+        if let Some(triangles) = crate::xr_bridge::world_triangles()
+            && let Some(marks) = self.xr_marks.as_mut()
+        {
+            marks.draw_triangles(
+                &self.device,
+                &self.queue,
+                encoder,
+                target,
+                self.hud.atlas_texture.as_ref(),
+                self.xr_eye_index,
+                eye.projection * eye.view,
+                &triangles,
+            );
         }
     }
     /// Starling VR: the HUD and the open screen, drawn as on the flat window into the GUI's
@@ -13528,17 +13545,24 @@ impl Renderer {
                 );
             }
             self.draw_xr_gui(encoder, frame, hud_target, eye.projection);
-            // Vivecraft's FOV reduction goes over the finished eye (`fovreduction.fsh`).
+            // Vivecraft's per-eye post pass goes over the finished eye (`fovreduction.fsh`:
+            // the water wobble and tint, hurt, freezing, sleep, pumpkin, FOV reduction). The
+            // wobble copies the eye, so not the layered HDR frame's separate HUD target.
+            let shaders = self.shader_pack_kind().is_some();
             if !self.xr_scope_pass
                 && let Some(marks) = self.xr_marks.as_mut()
                 && marks.format() == overlay.format
             {
-                marks.draw_vignette(
+                marks.draw_post(
+                    &self.device,
                     &self.queue,
                     encoder,
                     hud_target,
+                    hud.is_none().then_some(target_texture),
                     self.xr_eye_index,
                     self.xr_view_marks.fov_reduction,
+                    self.xr_view_marks.effects,
+                    shaders,
                 );
             }
             if overlay.real {

@@ -2,8 +2,9 @@
 //!
 //! - `VivecraftMovementInput.tick`: the free-move stick (`vivecraft.key.freeMoveStrafe`, the left
 //!   stick, the right one with `reverseHands`) read raw, as analog or digital movement
-//!   (`analogMovement`), with auto-sprint (`autoSprint`, `autoSprintThreshold`). The `move`
-//!   mixin (`mod_movement_keys`) puts it in the keys.
+//!   (`analogMovement`), with auto-sprint (`autoSprint`, `autoSprintThreshold`); with teleport
+//!   off, the off hand's trigger walks forward (`keyTeleportFallback`). The `move` mixin
+//!   (`mod_movement_keys`) puts it in the keys.
 //! - `LocalPlayer.moveRelative`: the direction the stick walks (`vrFreeMoveMode`: the off-hand
 //!   controller, the HMD, run-in-place (`body.rs`) or the room; the HMD while jumping), the
 //!   vertical part while flying (x5) or swimming, and `inertiaFactor` (`doDrag`). Starling's
@@ -90,6 +91,15 @@ fn digital(value: f32) -> f32 {
         1.0
     } else if value < -0.5 {
         -1.0
+    } else {
+        0.0
+    }
+}
+
+/// `Utils.applyDeadzone(axis, deadzone)`.
+fn apply_deadzone(axis: f32, deadzone: f32) -> f32 {
+    if axis.abs() > deadzone {
+        (axis.abs() - deadzone) / (1.0 - deadzone) * axis.signum()
     } else {
         0.0
     }
@@ -299,15 +309,43 @@ impl Game<'_> {
         let raw = buttons.stick[button_hand(&settings, 1)];
         let [x, y] = horizon_client::gamepad::radial(raw, STICK_DEADZONE);
         let moving = buttons.ingame && (x != 0.0 || y != 0.0);
-        let mut f = 0.0;
-        if moving {
-            f = y;
-            let (mut forward, left) = if settings.analog_movement {
-                (y, -x)
+        // `keyTeleportFallback`: the off hand's trigger pulled (oculus_defaults.json's `pull` on
+        // the left trigger, the right one reversed), its action enabled only while teleport is
+        // not (`VRPlayer.updateTeleportKeys`). Guess: not while InteractTracker owns that hand
+        // (`keyVRInteract`'s priority over the in-game set).
+        let fallback = if buttons.ingame
+            && !moving
+            && !super::fnr_vivecraft_hands::vivecraft_interact_owns(1)
+            && !self.vivecraft_teleport_enabled()
+        {
+            super::fnr_vivecraft_xr::vivecraft_trigger_pull()[button_hand(&settings, 1)]
+        } else {
+            0.0
+        };
+        // `[forwardImpulse, leftImpulse]`, the value auto-sprint reads and whether it does
+        // (`flag1`): the stick; else analog, the trigger's value past a 0.05 deadzone
+        // (`Utils.applyDeadzone`); else digital, `keyTeleportFallback.isDown()` (past 0.5)
+        // as the forward key, with no auto-sprint.
+        let input = if moving {
+            Some(if settings.analog_movement {
+                (y, -x, y, true)
             } else {
-                (digital(y), digital(-x))
-            };
-            if settings.auto_sprint {
+                (digital(y), digital(-x), y, true)
+            })
+        } else if fallback > 0.0 {
+            if settings.analog_movement {
+                let forward = apply_deadzone(fallback, 0.05);
+                (forward != 0.0).then_some((forward, 0.0, fallback, true))
+            } else {
+                (fallback > 0.5).then_some((1.0, 0.0, 0.0, false))
+            }
+        } else {
+            None
+        };
+        let mut f = 0.0;
+        if let Some((mut forward, left, value, sprints)) = input {
+            f = value;
+            if settings.auto_sprint && sprints {
                 if f >= settings.auto_sprint_threshold {
                     // `player.setSprinting(true)`: the sprint key, which the game's own
                     // sprint checks then start.
@@ -486,9 +524,10 @@ impl Game<'_> {
     /// The `pad` mixin (`poll_pads`' controller state): with `reverseHands` in a world, the
     /// in-game roles move as `oculus_defaults_reversed.json` has them: the right stick walks and
     /// its click jumps, the left stick's click sneaks, the left trigger attacks, X uses, A opens
-    /// the inventory. The grips stay (left back, right on). Guess: the pause button stays on Y
-    /// (and the menu button) and the radial menu on B, where radial.rs reads it; Vivecraft's
-    /// reversed file has the pause on B and the radial on Y.
+    /// the inventory. The grips stay (left back, right on). The pause (`ingameMenuButton`) is on
+    /// B: the VR layer puts its pause there itself (`ext::Layout::reverse_hands`, from xr.rs),
+    /// as it turns with the left stick, so the state's Start is kept; the radial menu is on Y
+    /// (radial.rs). Guess: the menu button pauses too.
     pub(in crate::game) fn vivecraft_reversed_pad(&self, state: PadState) -> PadState {
         let settings = mod_vivecraft::settings::shared().clone();
         let buttons = mcvr::buttons();
@@ -509,7 +548,52 @@ impl Game<'_> {
         out.set(Button::South, buttons.stick_click[0]);
         out.set(Button::RightStick, buttons.stick_click[1]);
         out.set(Button::North, buttons.primary[0]);
+        // Start: B (or the menu button), from the VR layer, as it is.
         out
+    }
+
+    /// `VRPlayer.getRightClickLookOverride(player, c)` for the item in `hand` (`NetworkHelper
+    /// .overrideLook` before `MultiPlayerGameMode.useItem` and `releaseUsingItem`): a snowball,
+    /// an egg, a spawn egg, a potion (any: `PotionItem` takes in the splash and lingering ones),
+    /// a bow or a charged crossbow goes along the hand's controller (`vrdata_world_pre
+    /// .getController(c).getDirection()`), or the bow's aim while an arrow is notched. None for
+    /// any other item: Vivecraft's look is then the crosshair's (`crossVec`), the permanent look
+    /// the player already faces. Ender pearls and tridents are not on Vivecraft's list, so they
+    /// go that way too. Guess: the bucket's case (`interactTracker.bukkit[c]`: toward the
+    /// controller held in water) is left out, as Starling's bucket aims its own ray.
+    pub(in crate::game) fn vivecraft_right_click_look(&self, offhand: bool) -> Option<(f32, f32)> {
+        if !self.vivecraft_in_world() {
+            return None;
+        }
+        let settings = mod_vivecraft::settings::shared().clone();
+        let stack = if offhand {
+            self.offhand.as_ref()
+        } else {
+            self.inventory.get(self.selected).and_then(Option::as_ref)
+        }?;
+        let id = &*stack.item;
+        let listed = matches!(
+            id,
+            "minecraft:snowball"
+                | "minecraft:egg"
+                | "minecraft:blue_egg"
+                | "minecraft:brown_egg"
+                | "minecraft:potion"
+                | "minecraft:splash_potion"
+                | "minecraft:lingering_potion"
+                | "minecraft:bow"
+        ) || id.ends_with("_spawn_egg")
+            || (id == "minecraft:crossbow" && stack.data().is_some_and(|d| !d.charged.is_empty()));
+        if !listed {
+            return None;
+        }
+        // `bowTracker.isNotched()`: the aim vector, reversed.
+        if let Some(look) = self.vivecraft_bow_look() {
+            return Some(look);
+        }
+        let (_, dir) = self.vivecraft_controller(&settings, usize::from(offhand))?;
+        let (yaw, pitch) = look_of(dir)?;
+        Some((near(self.yaw, yaw), pitch))
     }
 }
 

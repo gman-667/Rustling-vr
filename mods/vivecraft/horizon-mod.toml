@@ -241,3 +241,86 @@ bindings = [
     { name = "name", ty = "&str", value = "sound.name" },
     { name = "at", ty = "[f64; 3]", value = "sound.at" },
 ]
+
+# Vivecraft's `vivecraft:data` channel (`NetworkHelper`, src/game/network.rs).
+[[native.module]]
+id = "network"
+file = "crates/horizon-client/src/game.rs"
+name = "fnr_vivecraft_network"
+source = "src/game/network.rs"
+
+# A play packet from the server, before the game handles it (`ClientPacketListener`'s patches):
+# the login's and a new level's VERSION handshake, and the server's `vivecraft:data` packets.
+[[native.mixin]]
+id = "net_receive"
+target = "horizon_client::game::remote::Game<'_>::apply_packet"
+kind = "HEAD"
+helper = "src/mixins/net_receive.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "packet", ty = "&horizon_protocol::packets::play::Clientbound", value = "&packet" },
+]
+
+# A play packet on its way to the server (`Connection.send`): ACTIVEHAND before a use
+# (`NetworkHelper.sendActiveHand`).
+[[native.mixin]]
+id = "net_send"
+target = "horizon_client::game::remote::Game<'_>::send_play"
+kind = "HEAD"
+helper = "src/mixins/net_send.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "packet", ty = "&horizon_protocol::packets::play::Serverbound", value = "&packet" },
+]
+
+# After the local player's tick: `VRPlayer.postTick`'s `sendVRPlayerPositions`, the teleport
+# warning, TELEPORT and the bow's DRAW 0.
+[[native.mixin]]
+id = "net_tick"
+target = "horizon_client::game::remote::Game<'_>::tick_remote_player"
+kind = "AFTER_CALL"
+selector = "self.tick_local_player"
+require = 1
+helper = "src/mixins/net_tick.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
+# The integrated server: a player's packet (`ServerGamePacketListenerImpl.handleCustomPayload`'s
+# patch): single player's server is a Vivecraft server, as Vivecraft's own is.
+[[native.mixin]]
+id = "vive_server"
+target = "horizon_client::game::lan_actions::packets::Game<'_>::lan_guest_packet"
+kind = "HEAD"
+helper = "src/mixins/vive_server.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "conn", ty = "u32", value = "conn" },
+    { name = "packet", ty = "&horizon_protocol::packets::play::Serverbound", value = "&packet" },
+]
+
+# The integrated server: a player's projectile as it joins the level (`Projectile.spawnProjectile`):
+# from a VR player's hand (`AbstractArrow`, `ThrowableProjectile`, `Projectile.shootFromRotation`
+# and `CrossbowItem` patches with `ServerVivePlayer`).
+[[native.mixin]]
+id = "vive_aim"
+target = "horizon_client::game::projectile_spawned::Game<'_>::spawn_projectile"
+kind = "MODIFY_ARG"
+selector = "self.add_projectile"
+require = 1
+helper = "src/mixins/vive_aim.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "horizon_client::projectiles::Projectile", value = "$value" },
+]
+
+# `VRPlayer.getRightClickLookOverride`: snowballs, eggs, spawn eggs, potions, the bow and a charged
+# crossbow are used along the hand's look (movement.rs).
+[[native.mixin]]
+id = "use_look"
+target = "horizon_client::game::network::remote::use_item::Game<'_>::use_rotation"
+kind = "RETURN"
+helper = "src/mixins/use_look.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "hand", ty = "Hand", value = "hand" },
+    { name = "value", ty = "(f32, f32)", value = "$value" },
+]

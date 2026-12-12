@@ -1,13 +1,14 @@
-//! Starling VR: Vivecraft's radial menu (`RadialHandler`, `GuiRadial`) in the game. B opens and
-//! closes it as `MCVR.processBindings` does with `keyRadialMenu`; both controllers point at it
+//! Starling VR: Vivecraft's radial menu (`RadialHandler`, `GuiRadial`) in the game. B (Y with
+//! `reverseHands`, oculus_defaults_reversed.json) opens and closes it as `MCVR.processBindings`
+//! does with `keyRadialMenu`; both controllers point at it
 //! and their triggers press (`RadialHandler.processBindings`), and a press clicks the key
 //! binding its button names. Its picture is drawn at the end of the HUD batch, from
 //! `HudBatch::xr_radial_from`, which the renderer puts on the radial menu's own quad.
 //!
 //! The keyboard (`KeyboardHandler` with the flat `GuiKeyboard`) goes the same way: it opens on
 //! a text field (`autoOpenKeyboard`, a field that can't lose focus, or a click on the field), on
-//! `vivecraft.key.toggleKeyboard` (the radial menu's button, or the left stick's click on a
-//! menu), sits under the open screen or ahead of the head, takes both controllers' rays, and its
+//! `vivecraft.key.toggleKeyboard` (the radial menu's button, or a long press on the pause
+//! button, Y's `long` in oculus_defaults.json, B's with `reverseHands`), sits under the open screen or ahead of the head, takes both controllers' rays, and its
 //! keys type into the focused field as the game's input method and keys would. Its picture
 //! goes on the same overlay quad (one of the two shows at a time).
 use super::*;
@@ -40,6 +41,29 @@ struct Radial {
     mouse_down: bool,
     /// Frames left to see whether a click landed on a text field.
     tap_pending: u8,
+    /// The pause button was held past its long press last frame / during this press.
+    pause_long: bool,
+    pause_press_long: bool,
+}
+
+/// `mcvr::Buttons` (`[right, left]`) in Vivecraft's controller order (0 the main hand, 1 the
+/// other: swapped with `reverseHands`, as `MCOpenVR` swaps the controllers), so the main hand's
+/// B (Y reversed) is `secondary[0]` (`keyRadialMenu`) and the other's Y (B reversed)
+/// `secondary[1]` (`keyMenuButton`).
+fn vivecraft_order(b: mcvr::Buttons, reversed: bool) -> mcvr::Buttons {
+    if !reversed {
+        return b;
+    }
+    let swap = |[r, l]: [bool; 2]| [l, r];
+    mcvr::Buttons {
+        trigger: swap(b.trigger),
+        grip: swap(b.grip),
+        primary: swap(b.primary),
+        secondary: swap(b.secondary),
+        stick_click: swap(b.stick_click),
+        stick: [b.stick[1], b.stick[0]],
+        ingame: b.ingame,
+    }
 }
 
 /// `vivecraft.key.toggleKeyboard` pressed (the radial menu's button), for the next frame.
@@ -132,13 +156,28 @@ impl Game<'_> {
         if on_field {
             radial.tap_pending = 0;
         }
-        let buttons = mcvr::buttons();
-        let last = std::mem::replace(&mut radial.last, buttons);
         let settings = mod_vivecraft::settings::shared().clone();
-        let poses = mcvr::room_poses();
+        let buttons = vivecraft_order(mcvr::buttons(), settings.reverse_hands);
+        let last = std::mem::replace(&mut radial.last, buttons);
+        // Vivecraft's controllers: 0 the main hand.
+        let poses = super::fnr_vivecraft_movement::vivecraft_room_poses(&settings);
+        // `keyToggleKeyboard` (the pause button's long press) clicks once it is long;
+        // `keyMenuButton` clicks on a shorter press's release (the VR layer's pause comes then).
+        let pause_long = super::fnr_vivecraft_xr::vivecraft_pause_long();
+        let long_pressed = pause_long && !std::mem::replace(&mut radial.pause_long, pause_long);
+        if long_pressed {
+            radial.pause_press_long = true;
+        }
+        let menu_click =
+            !buttons.secondary[1] && last.secondary[1] && !radial.pause_press_long;
+        if !buttons.secondary[1] {
+            radial.pause_press_long = false;
+        }
         let playing = self.screen == Screen::Playing && self.title.is_none() && self.player.is_some();
         let Some(hmd) = poses.hmd else {
             mcvr::set_radial_quad(None);
+            drop(guard);
+            self.vivecraft_physical_keyboard_frame(batch, None, &settings);
             return;
         };
         let ctx = GuiContext {
@@ -156,12 +195,14 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let text_width =
             |s: &str| atlas.font.width_text(&horizon_client::text::Text::literal(s)) as i32;
-        // GuiHandler.onScreenChanged: a screen opening closes the menu; and the menu button.
-        if radial.handler.is_showing() && (!playing || (buttons.secondary[1] && !last.secondary[1]))
+        // GuiHandler.onScreenChanged: a screen opening closes the menu; and the menu button
+        // (`keyMenuButton` with `RadialHandler.isShowing()`).
+        if radial.handler.is_showing() && (!playing || menu_click)
         {
             radial.handler.set_overlay_showing(false, None, &settings, &ctx, gui, &key_name, &text_width);
         }
-        // MCVR.processBindings: keyRadialMenu (B, on the right controller) toggles it.
+        // MCVR.processBindings: keyRadialMenu (the main hand's B, Y reversed) toggles it, from
+        // controller 0 (`ControllerType.RIGHT`, the main hand either way).
         if playing && buttons.secondary[0] && !last.secondary[0] {
             let showing = !radial.handler.is_showing();
             radial.handler.set_overlay_showing(
@@ -202,10 +243,10 @@ impl Game<'_> {
         let events =
             radial.handler.process_bindings(&settings, &input, gui, size, &key_name, &text_width);
 
-        // KeyboardHandler. Guess: the flat keyboard (`GuiKeyboard`) whatever `physicalKeyboard`
-        // says, as only it can go on the overlay quad; the 3D one is not drawn yet.
+        // KeyboardHandler: the physical keyboard (`physicalKeyboard`, Vivecraft's default) in
+        // the world (view.rs), or the flat one (`GuiKeyboard`) on the overlay quad.
         let mut kb_settings = settings.clone();
-        kb_settings.physical_keyboard = false;
+        let physical = kb_settings.physical_keyboard;
         let (gui_pos_room, gui_rotation_room, gui_scale) =
             super::fnr_vivecraft_xr::vivecraft_gui_place();
         let mut gui_handler = GuiHandler::default();
@@ -252,10 +293,9 @@ impl Game<'_> {
         let open = (gained && (kb_settings.auto_open_keyboard || fixed))
             || (gained && screen_open && radial.screen_frames > 10)
             || (on_field && focused);
-        // vivecraft.key.toggleKeyboard: the radial menu's button, or (Guess: Starling's menus
-        // have no binding of their own) the left stick's click while a screen is open.
-        let toggle = TOGGLE_KEYBOARD.swap(false, Ordering::Relaxed)
-            || (screen_open && buttons.stick_click[1] && !last.stick_click[1]);
+        // vivecraft.key.toggleKeyboard: the radial menu's button, or the pause button's long
+        // press (the global action set: in a world and on menus).
+        let toggle = TOGGLE_KEYBOARD.swap(false, Ordering::Relaxed) || long_pressed;
         let want = if toggle {
             Some(!radial.keyboard.is_showing())
         } else if open && !radial.keyboard.is_showing() {
@@ -322,11 +362,23 @@ impl Game<'_> {
                 }
             }
             key_events.extend(pressed);
-            let hovered = radial.keyboard.ui.hovered(&kb_settings, gui, size);
-            key_hovered = Some(hovered);
+            if !physical {
+                let hovered = radial.keyboard.ui.hovered(&kb_settings, gui, size);
+                key_hovered = Some(hovered);
+            }
         }
+        // The physical keyboard's boxes and labels (`PhysicalKeyboard.render`), for view.rs.
+        let physical_frame = (physical && radial.keyboard.is_showing()).then(|| {
+            let time = millis() as f32 / 50.0;
+            let render = radial.keyboard.physical_keyboard.render(&kb_settings, time, &text_width, 9);
+            super::fnr_vivecraft_view::PhysicalKeyboardFrame {
+                render,
+                pos_room: radial.keyboard.pos_room,
+                rotation_room: radial.keyboard.rotation_room,
+            }
+        });
 
-        let keyboard = radial.keyboard.is_showing();
+        let keyboard = radial.keyboard.is_showing() && !physical;
         let showing = radial.handler.is_showing() && !keyboard;
         mcvr::set_radial_quad(if keyboard {
             Some((radial.keyboard.pos_room, radial.keyboard.rotation_room))
@@ -342,6 +394,7 @@ impl Game<'_> {
             None
         };
         drop(guard);
+        self.vivecraft_physical_keyboard_frame(batch, physical_frame, &kb_settings);
         for event in events {
             if let RadialEvent::Press(RadialPress::Binding(name)) = event {
                 self.vivecraft_press_binding(&name);
@@ -502,6 +555,11 @@ impl Game<'_> {
             // keyTogglePlayerList: `gui.showPlayerList = !showPlayerList`.
             "vivecraft.key.toggleplayerlist" => {
                 self.vivecraft_toggle_player_list();
+                return;
+            }
+            // keyToggleMovement: free move or teleport (teleport.rs).
+            "vivecraft.key.togglemovement" => {
+                self.vivecraft_toggle_movement();
                 return;
             }
             "vivecraft.key.quicktorch" => {

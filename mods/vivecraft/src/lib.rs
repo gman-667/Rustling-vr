@@ -14,6 +14,7 @@
 
 pub mod gameplay;
 pub mod gui;
+pub mod network;
 pub mod provider;
 pub mod settings;
 pub mod utils;

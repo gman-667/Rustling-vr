@@ -47,6 +47,10 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
 
 /// The most pointer events kept for a game that is not reading them.
 const POINTER_QUEUE: usize = 256;
+/// A held pause button's long press (Guess: SteamVR's, which OpenXR doesn't give).
+const LONG_PRESS: std::time::Duration = std::time::Duration::from_millis(500);
+/// The frames a short press's pause stays down.
+const PAUSE_PULSE_FRAMES: u8 = 3;
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -252,8 +256,18 @@ pub(crate) struct Controls {
     /// What the headset draws of the controllers this frame, and the cursor on the window.
     pub(crate) scene: crate::hands::Scene,
     pub(crate) cursor_uv: Option<[f32; 2]>,
-    /// The right stick, for snap turning.
+    /// The sticks, for turning: the right one turns, the left with a mod's
+    /// `ext::Layout::reverse_hands`.
     pub(crate) right_stick: [f32; 2],
+    pub(crate) left_stick: [f32; 2],
+    /// The last layout's `ext::Layout::reverse_hands` and `pause_long_press`.
+    pub(crate) reverse_hands: bool,
+    pub(crate) pause_long_press: bool,
+    /// The pause button: when it went down (with `pause_long_press`), whether that press is
+    /// long already, and the frames left of a short press's pause.
+    pause_held: Option<std::time::Instant>,
+    pause_long: bool,
+    pause_pulse: u8,
     /// The events sent so far, for the log.
     sent: u64,
     left_down: bool,
@@ -342,6 +356,12 @@ impl Controls {
             cursor_uv: None,
             sent: 0,
             right_stick: [0.0; 2],
+            left_stick: [0.0; 2],
+            reverse_hands: false,
+            pause_long_press: false,
+            pause_held: None,
+            pause_long: false,
+            pause_pulse: 0,
             left_down: false,
             right_down: false,
             middle_down: false,
@@ -421,6 +441,7 @@ impl Controls {
                 .unwrap_or([0.0, 0.0])
         });
         self.right_stick = stick[1];
+        self.left_stick = stick[0];
         let clicks = [
             bool_of(&self.stick_click, left)?,
             bool_of(&self.stick_click, right)?,
@@ -468,12 +489,41 @@ impl Controls {
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
         let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
+        // The pause button: Y, B with the mod's hands reversed (oculus_defaults_reversed.json's
+        // `vivecraft.key.ingameMenuButton` on the right B). With a long press of the mod's
+        // (Vivecraft's `toggleKeyboard`, the same button's `long`), SteamVR's click comes only
+        // when it is let go before the long press (Guess: SteamVR's long press is taken to be
+        // 0.5 s, and the click is held a few frames so the game's pad poll sees it).
+        let pause_button = if self.reverse_hands { b } else { y };
+        let pause = if self.pause_long_press {
+            let now = std::time::Instant::now();
+            if pause_button {
+                let since = *self.pause_held.get_or_insert(now);
+                if now.duration_since(since) >= LONG_PRESS {
+                    self.pause_long = true;
+                }
+            } else {
+                if self.pause_held.take().is_some() && !self.pause_long {
+                    self.pause_pulse = PAUSE_PULSE_FRAMES;
+                }
+                self.pause_long = false;
+            }
+            let pulse = self.pause_pulse > 0;
+            self.pause_pulse = self.pause_pulse.saturating_sub(1);
+            pulse
+        } else {
+            self.pause_held = None;
+            self.pause_long = false;
+            self.pause_pulse = 0;
+            pause_button
+        };
         // The buttons, for a VR mod (`ext`; Vivecraft's bindings read them).
         crate::ext::with(|e| {
             e.buttons(&crate::ext::Buttons {
                 // A menu trigger is a pointer click only. Don't expose it through the
                 // controller/mod input bridge, where Minecraft can treat it as a pad button.
                 trigger: [self.triggers[1] && world, self.triggers[0] && world],
+                trigger_pull: if world { [trigger[1], trigger[0]] } else { [0.0; 2] },
                 pointer_trigger: [self.triggers[1], self.triggers[0]],
                 grip: [self.squeezes[1], self.squeezes[0]],
                 primary: [a, x],
@@ -481,6 +531,7 @@ impl Controls {
                 stick_click: [clicks[1], clicks[0]],
                 stick: [stick[1], stick[0]],
                 menu,
+                pause_long: self.pause_long,
                 ingame: world,
             })
         });
@@ -587,7 +638,9 @@ impl Controls {
                 (Button::South, clicks[0]),
                 (Button::North, x),
                 // B is Vivecraft's radial menu (`vivecraft.key.radialmenu`), on the game's side.
-                (Button::Start, y || menu),
+                // (B with the mod's hands reversed; on a short press's release with its long
+                // press.)
+                (Button::Start, pause || menu),
                 (Button::LeftBumper, grip(0) && !overlay),
                 (Button::RightBumper, grip(1) && !overlay),
                 (Button::RightStick, clicks[1]),

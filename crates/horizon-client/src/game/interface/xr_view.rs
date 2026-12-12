@@ -8,7 +8,9 @@
 //! come through `xr_bridge::view_options` (Vivecraft's defaults until it sets them).
 use super::*;
 use glam::{DMat4, DVec3};
-use horizon_client_render::xr_bridge::{self, Blockers, Mark, PointerMode, ViewMarks, ViewOptions};
+use horizon_client_render::xr_bridge::{
+    self, Blockers, EyeEffects, Mark, PointerMode, ViewMarks, ViewOptions,
+};
 
 impl Game<'_> {
     /// Hands this frame's marks to the renderer. `alpha` is the frame's camera partial tick.
@@ -22,8 +24,76 @@ impl Game<'_> {
             shadow: self.xr_shadow(&o, alpha),
             blockers: self.xr_blockers(),
             fov_reduction: o.fov_reduction,
+            effects: self.xr_eye_effects(alpha as f32),
         };
         xr_bridge::set_view_marks(marks);
+    }
+
+    /// The player's part of Vivecraft's per-eye post pass (`Minecraft.renderSingleView`'s
+    /// `postprocesseye`, read by `fovreduction.fsh`), at partial tick `partial`: the hurt flash
+    /// and low-health pulse (`redalpha`), freezing (`bluealpha`), sleeping (`blackalpha`), the
+    /// pumpkin, and the eye in water (`GameRenderer.setupOverlayStatus`'s `inwater`). Not
+    /// ported: `isWalkingAbout`'s 0.5 black (no walkabout binding); `inportal`, which
+    /// Vivecraft_118 never sets (its portal swirl never shows).
+    fn xr_eye_effects(&self, partial: f32) -> EyeEffects {
+        let Some(p) = self.player.as_ref() else {
+            return EyeEffects::default();
+        };
+        // `Util.getMillis() / 1000`: seconds on a clock of its own.
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let time = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        let alive = !p.health.dead_or_dying();
+        let eye_y = p.position.y + f64::from(p.dimensions.eye_height);
+        // `setupOverlayStatus`: not for a spectator or a dead player (no menu room in the world).
+        let in_water =
+            alive && !self.spectator() && self.eye_in_water(p.position.x, eye_y, p.position.z);
+        // `getArmor(3)` is the head; `!hasTag() || CustomModelData == 0`. Guess: 26.x's
+        // `custom_model_data` component stands for the tag.
+        let pumpkin = self.armor[0].as_ref().is_some_and(|s| {
+            &*s.item == "minecraft:carved_pumpkin"
+                && s.extra.as_ref().is_none_or(|d| {
+                    !d.other.iter().any(|(k, _)| k == "minecraft:custom_model_data")
+                })
+        });
+        let max = p
+            .attributes
+            .key("minecraft:max_health")
+            .and_then(|k| {
+                p.attributes
+                    .value(Some(k), horizon_world::attribute_map::ValueKind::Computed)
+                    .ok()
+            })
+            .unwrap_or(20.0) as f32;
+        // `healthpercent = (1 - health / max - 0.5) * 0.75`.
+        let health = (1.0 - p.health.health() / max.max(f32::MIN_POSITIVE) - 0.5) * 0.75;
+        let hurt = p.health.hurt_animation_time as f32 - partial;
+        let duration = p.health.hurt.hurt_duration as f32;
+        let mut red = if hurt > 0.0 && duration > 0.0 {
+            // The hurt flash: `healthpercent + sin((t/d)^4 · π) · 0.5`.
+            let t = hurt / duration;
+            health + (t * t * t * t * std::f32::consts::PI).sin() * 0.5
+        } else if self.creative {
+            0.0
+        } else {
+            // The low-health pulse.
+            (f64::from(health) * ((2.5 * time) / (f64::from(1.0 - health) + 0.1)).sin().abs())
+                as f32
+        };
+        let mut blue = 0.0;
+        let freeze = p.percent_frozen();
+        if freeze > 0.0 {
+            blue = red.max(freeze / 2.0);
+            red = 0.0;
+        }
+        let black = if self.sleeping.is_some() { 0.8 } else { 0.0 };
+        EyeEffects {
+            in_world: true,
+            in_water,
+            pumpkin,
+            red,
+            blue,
+            black,
+        }
     }
 
     /// A screen is open over the world (Vivecraft's `mc.screen != null`).

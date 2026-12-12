@@ -1,6 +1,12 @@
 use super::*;
 
 impl Game<'_> {
+    /// The look the UseItem packet carries for `hand` (the player's own; a mod may give the
+    /// hand's, as Vivecraft's `getRightClickLookOverride` does).
+    fn use_rotation(&self, hand: Hand) -> (f32, f32) {
+        let _ = hand;
+        (self.yaw, self.pitch)
+    }
     /// MultiPlayerGameMode.useItem for `hand`, if it holds something: whether
     /// the click ends there, as far as this client can tell (`use_ends_click`).
     pub(super) fn remote_use_item(&mut self, hand: Hand) -> bool {
@@ -16,11 +22,12 @@ impl Game<'_> {
             return false;
         }
         let seq = self.next_sequence();
+        let (yaw, pitch) = self.use_rotation(hand);
         self.send(S::UseItem(play::UseItem {
             hand: hand_id(hand),
             sequence: seq,
-            yaw: self.yaw,
-            pitch: self.pitch,
+            yaw,
+            pitch,
         }));
         let Some(info) = self.items().get(&held.item).cloned() else {
             return false;

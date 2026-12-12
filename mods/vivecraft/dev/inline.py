@@ -23,6 +23,9 @@ TOUCHED = [
     "crates/horizon-client/src/game/interface/player_hooks.rs",
     "crates/horizon-client/src/game/interface/pad/mod.rs",
     "crates/horizon-client/src/game/interface/level_sounds.rs",
+    "crates/horizon-client/src/game/network/remote/use_item.rs",
+    "crates/horizon-client/src/game/network/lan_actions/packets.rs",
+    "crates/horizon-client/src/game/items/projectile_spawned.rs",
 ]
 # The mixins of horizon-mod.toml, as the tool leaves them: after this line, this.
 AFTER = {
@@ -37,6 +40,10 @@ AFTER = {
             "            &mut world_geometry,\n            &mut entities,\n        );\n",
             "        self.draw_vivecraft_teleport_arc(&mut world_geometry, title);\n"),
     # RETURN, written as a return at the top: the same look.
+    "use_look": ("crates/horizon-client/src/game/network/remote/use_item.rs",
+                 "    fn use_rotation(&self, hand: Hand) -> (f32, f32) {\n",
+                 "        if let Some(look) = self.vivecraft_right_click_look(matches!(hand, Hand::Off)) {\n"
+                 "            return look;\n        }\n"),
     "look": ("crates/horizon-client/src/game.rs", "    fn interaction_rotation(&self) -> (f32, f32) {\n",
              "        if let Some(look) = self.vivecraft_look() {\n            return look;\n        }\n"),
     # RETURN, written as a return at the top (Some only with reverseHands).
@@ -62,6 +69,22 @@ AFTER = {
     "local_sound": ("crates/horizon-client/src/game/interface/level_sounds.rs",
                     "    pub(super) fn play_client_local_sound(&mut self, sound: LevelSound<'_>) {\n",
                     "        self.vivecraft_level_sound(sound.name, sound.at);\n"),
+    "net_receive": ("crates/horizon-client/src/game/network/remote/mod.rs",
+                    "    pub(in crate::game) fn apply_packet(&mut self, packet: C) -> Result<()> {\n",
+                    "        self.vivecraft_client_packet(&packet);\n"),
+    "net_send": ("crates/horizon-client/src/game/network/remote/mod.rs",
+                 "    pub(super) fn send_play(&self, packet: S) -> bool {\n",
+                 "        self.vivecraft_packet_sending(&packet);\n"),
+    "net_tick": ("crates/horizon-client/src/game/network/remote/mod.rs",
+                 "        let result = self.tick_local_player(entity_collisions, pushed, sprint_window);\n",
+                 "        self.vivecraft_network_tick();\n"),
+    "vive_server": ("crates/horizon-client/src/game/network/lan_actions/packets.rs",
+                    "    pub(in crate::game) fn lan_guest_packet(&mut self, conn: u32, packet: S) {\n",
+                    "        self.vivecraft_guest_packet(conn, &packet);\n"),
+    # MODIFY_ARG on add_projectile's argument, written as a rebinding at the top.
+    "vive_aim": ("crates/horizon-client/src/game/items/projectile_spawned.rs",
+                 "    pub(super) fn spawn_projectile(&mut self, projectile: Projectile, stack: &ItemStack) -> u32 {\n",
+                 "        let projectile = self.vivecraft_aim_projectile(projectile);\n"),
 }
 
 

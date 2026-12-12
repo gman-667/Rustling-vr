@@ -24,6 +24,8 @@ pub struct Buttons {
     /// keyboard), which the pointer's clicks don't reach.
     pub pointer_trigger: [bool; 2],
     pub grip: [bool; 2],
+    /// How far each trigger is pulled (0 to 1), in a world only, as `trigger`.
+    pub trigger_pull: [f32; 2],
     /// A and X.
     pub primary: [bool; 2],
     /// B and Y.
@@ -33,6 +35,10 @@ pub struct Buttons {
     pub stick: [[f32; 2]; 2],
     /// The menu button (left).
     pub menu: bool,
+    /// With `Layout::pause_long_press`: the pause button (Y, or B with `Layout::reverse_hands`)
+    /// has been held past a long press (from then until it is let go); its pause comes only
+    /// on a shorter press, when it is let go. Menus too.
+    pub pause_long: bool,
     /// Playing in a world, no screen open.
     pub ingame: bool,
 }
@@ -177,6 +183,12 @@ pub struct Layout {
     pub steer: Steer,
     /// Around the title screens' window: a room (Vivecraft's), else Starling VR's panorama.
     pub menu_room: Option<MenuRoom>,
+    /// The mod's main hand is the left (Vivecraft's `reverseHands`): the left stick turns
+    /// (the right one walks, on the mod's side) and B is the pause button instead of Y.
+    pub reverse_hands: bool,
+    /// The pause button has a long press of the mod's (`Buttons::pause_long`; Vivecraft's
+    /// `toggleKeyboard`), so the pause comes on a short press's release instead of at once.
+    pub pause_long_press: bool,
 }
 
 impl Layout {

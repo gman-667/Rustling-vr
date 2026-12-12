@@ -220,6 +220,28 @@ pub struct ViewMarks {
     pub blockers: Option<Blockers>,
     /// The comfort vignette's options this frame.
     pub fov_reduction: Option<FovReduction>,
+    /// The player's state behind Vivecraft's per-eye post pass (`fovreduction.fsh`).
+    pub effects: EyeEffects,
+}
+
+/// Starling VR: what Vivecraft's per-eye post pass (`Minecraft.renderSingleView`'s
+/// `postprocesseye`, `fovreduction.fsh`) shows of the player this frame. The renderer steps the
+/// water wobble per eye, as Vivecraft does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EyeEffects {
+    /// `player != null && level != null`: else the water wobble and the pumpkin are cleared.
+    pub in_world: bool,
+    /// `GameRenderer.inwater` (`isEyeInFluid(WATER)`, not a spectator, alive).
+    pub in_water: bool,
+    /// A carved pumpkin on the head without `CustomModelData` (`pumpkineffect`): the view shrinks
+    /// to an orange-rimmed circle.
+    pub pumpkin: bool,
+    /// `redalpha`: the hurt flash and the low-health pulse (not above 0: none).
+    pub red: f32,
+    /// `bluealpha`: freezing (not above 0: none).
+    pub blue: f32,
+    /// `blackalpha`: sleeping.
+    pub black: f32,
 }
 
 /// Which of the 5×5×5 blocks around `origin` (its middle) block the view
@@ -267,6 +289,14 @@ static VIEW_MARKS: Mutex<ViewMarks> = Mutex::new(ViewMarks {
     shadow: None,
     blockers: None,
     fov_reduction: None,
+    effects: EyeEffects {
+        in_world: false,
+        in_water: false,
+        pumpkin: false,
+        red: 0.0,
+        blue: 0.0,
+        black: 0.0,
+    },
 });
 
 /// The game's marks for the eyes of the frame it is building.
@@ -277,6 +307,37 @@ pub fn set_view_marks(marks: ViewMarks) {
 /// What `set_view_marks` last set.
 pub(crate) fn view_marks() -> ViewMarks {
     *VIEW_MARKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starling VR: a vertex of the triangles a VR mod has the eyes draw in the world this frame
+/// (Vivecraft's physical keyboard, `PhysicalKeyboard.render`): over the world and under the
+/// hands, alpha blended, no depth test.
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct WorldVertex {
+    /// From the game's camera, in blocks (the eyes' and hands' frame).
+    pub pos: [f32; 3],
+    /// Its place in the GUI atlas, when `textured` is 1.
+    pub uv: [f32; 2],
+    /// RGBA, 0 to 1, multiplying the texture.
+    pub color: [f32; 4],
+    /// 1: sampled from the GUI atlas (a label's glyph); 0: a plain colour.
+    pub textured: f32,
+}
+
+static WORLD_TRIANGLES: Mutex<Option<std::sync::Arc<Vec<WorldVertex>>>> = Mutex::new(None);
+
+/// The triangles (three vertices each) the eyes draw in the world, None or empty for none.
+pub fn set_world_triangles(triangles: Option<std::sync::Arc<Vec<WorldVertex>>>) {
+    *WORLD_TRIANGLES.lock().unwrap_or_else(|e| e.into_inner()) = triangles;
+}
+
+/// What `set_world_triangles` last set.
+pub(crate) fn world_triangles() -> Option<std::sync::Arc<Vec<WorldVertex>>> {
+    WORLD_TRIANGLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// What takes the frames: horizon-xr's OpenXR session.

@@ -32,6 +32,22 @@ static BODY: std::sync::Mutex<Option<(f32, f32, bool)>> = std::sync::Mutex::new(
 /// `layout`.
 static ROTATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// What the buttons give beyond `mcvr::Buttons`, from the last frame: how far each trigger is
+/// pulled (`[right, left]`, in a world only; `keyTeleportFallback`'s analog value) and whether
+/// the pause button is held past its long press (`vivecraft.key.toggleKeyboard`, Y's `long`).
+static TRIGGER_PULL: std::sync::Mutex<[f32; 2]> = std::sync::Mutex::new([0.0; 2]);
+static PAUSE_LONG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How far the triggers are pulled, `[right, left]` (0 off a world).
+pub(in crate::game) fn vivecraft_trigger_pull() -> [f32; 2] {
+    *TRIGGER_PULL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The pause button (Y, B with `reverseHands`) is held past its long press.
+pub(in crate::game) fn vivecraft_pause_long() -> bool {
+    PAUSE_LONG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The local player, each client tick (body.rs): the room's floor goes on its feet.
 pub(in crate::game) fn vivecraft_publish_body(
     player: Option<&horizon_client::motion::PlayerMotion>,
@@ -61,11 +77,9 @@ pub(in crate::game) fn vivecraft_rotate(left: bool) {
 /// `VRPlayer.worldScale`: `VRSettings.worldScale` (1 in the menu room, which Starling has not).
 /// The VR layer draws the room at this scale, and body.rs and teleport.rs read it from here.
 pub(in crate::game) fn world_scale(settings: &VRSettings) -> f32 {
-    if settings.world_scale.is_finite() && settings.world_scale > 0.0 {
-        settings.world_scale
-    } else {
-        1.0
-    }
+    // A Vivecraft server's SETTING_OVERRIDE (worldScale and its range) applies first.
+    let scale = super::fnr_vivecraft_network::vivecraft_world_scale_overridden(settings);
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
 /// `vrPlayer.worldScale` now, for the trackers.
@@ -222,6 +236,8 @@ impl Extension for Vivecraft {
             stick: b.stick,
             ingame: b.ingame,
         });
+        *TRIGGER_PULL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = b.trigger_pull;
+        PAUSE_LONG.store(b.pause_long, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn gui_cursor(&mut self, frame: &ext::Frame) -> Option<[f64; 2]> {
@@ -341,6 +357,12 @@ impl Extension for Vivecraft {
             seated: self.settings.seated,
             steer,
             menu_room,
+            // `reverseHands`: oculus_defaults_reversed.json turns with the left stick and pauses
+            // on B.
+            reverse_hands: self.settings.reverse_hands,
+            // oculus_defaults.json: the pause button's `long` is `vivecraft.key.toggleKeyboard`
+            // (the global set: menus too), which radial.rs reads.
+            pause_long_press: true,
         })
     }
 }

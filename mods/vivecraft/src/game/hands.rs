@@ -121,6 +121,10 @@ impl Game<'_> {
     /// turned the short way from the player's as `interaction_rotation` turns it. None while
     /// no arrow is notched.
     pub(in crate::game) fn vivecraft_bow_look(&self) -> Option<(f32, f32)> {
+        // `overrideLook` is for a server without Vivecraft's data; one with it aims from the poses.
+        if super::fnr_vivecraft_network::vivecraft_server_wants_data() {
+            return None;
+        }
         let [x, y, z] = vivecraft_bow_aim()?;
         let length = (x * x + y * y + z * z).sqrt();
         let yaw = (-x).atan2(z).to_degrees() as f32;
@@ -1090,8 +1094,9 @@ impl BowGame for VrGame<'_, '_> {
         // The use key goes up with the draw (`vr_hands_hold_use`), and the game's input
         // releases the bow (`MultiPlayerGameMode.releaseUsingItem`) on its next tick.
     }
-    fn send_draw(&mut self, _draw: f32) {
-        // No-op: no Vivecraft server channel; the server times the draw itself.
+    fn send_draw(&mut self, draw: f32) {
+        // NetworkHelper.sendDraw (only to a Vivecraft server, `vivecraft_send_draw` checks).
+        self.game.vivecraft_send_draw(draw);
     }
     fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
         super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);

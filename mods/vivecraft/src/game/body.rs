@@ -287,12 +287,11 @@ impl JumpWorld for BodyWorld<'_, '_> {
     fn is_passenger(&self) -> bool {
         self.passenger()
     }
-    /// Guess: `NetworkHelper.serverAllowsClimbey` comes from a Vivecraft server's handshake;
-    /// Starling speaks no Vivecraft channel, so no server allows Jump Boots.
+    /// `NetworkHelper.serverAllowsClimbey`, from the server's CLIMBING (network.rs).
     fn server_allows_climbey(&self) -> bool {
-        false
+        super::fnr_vivecraft_network::vivecraft_server_allows_climbey()
     }
-    /// Only asked once the server allows Jump Boots (never, above).
+    /// Guess: Jump Boots (a Vivecraft server's custom-named item) aren't recognised yet.
     fn climbey_jump_equipped(&self) -> bool {
         false
     }
@@ -469,12 +468,11 @@ impl ClimbWorld for BodyWorld<'_, '_> {
     fn xxa(&self) -> f32 {
         self.player().map_or(0.0, |p| p.applied_input[0])
     }
-    /// Guess: as for Jump Boots, no Vivecraft server, so no Climb Claws: Vivecraft's climbing
-    /// on a vanilla server (ladders and vines, no grab button).
+    /// `NetworkHelper.serverAllowsClimbey`, from the server's CLIMBING (network.rs).
     fn server_allows_climbey(&self) -> bool {
-        false
+        super::fnr_vivecraft_network::vivecraft_server_allows_climbey()
     }
-    /// Only asked once the server allows Climb Claws (never, above).
+    /// Guess: Climb Claws (a Vivecraft server's custom-named shears) aren't recognised yet.
     fn climbey_climb_equipped(&self) -> bool {
         false
     }
@@ -657,11 +655,15 @@ impl ClimbWorld for BodyWorld<'_, '_> {
             .as_ref()
             .is_none_or(|r| r.session.address == "local")
     }
-    /// Guess: the integrated server's player is not in the client's reach here; its fall
-    /// distance is left to the server (the client's own is reset each tick it holds on).
-    fn reset_server_player_fall_distance(&mut self) {}
-    /// No Vivecraft channel to send it on.
-    fn send_climbing_packet(&mut self) {}
+    /// Guess: the integrated server runs on its own thread here, so its player's fall distance
+    /// is reset by the CLIMBING packet, which it takes as a Vivecraft server (network.rs).
+    fn reset_server_player_fall_distance(&mut self) {
+        self.game.vivecraft_send_climbing();
+    }
+    /// CLIMBING (network.rs).
+    fn send_climbing_packet(&mut self) {
+        self.game.vivecraft_send_climbing();
+    }
     fn controller_net_movement(&self, c: usize, seconds: f64) -> RVec3 {
         self.hist.controller[c].net_movement(seconds, self.now)
     }
@@ -677,12 +679,10 @@ impl ClimbWorld for BodyWorld<'_, '_> {
 }
 
 impl CrawlWorld for BodyWorld<'_, '_> {
-    /// Guess: `NetworkHelper.serverAllowsCrawling` comes from a Vivecraft server's handshake
-    /// (its CRAWL packet has the server hold the swimming pose too); Starling speaks no
-    /// Vivecraft channel, so no server allows it and the tracker stays off, as Vivecraft's does
-    /// on a vanilla server.
+    /// `NetworkHelper.serverAllowsCrawling`, from the server's CRAWL (network.rs); off on a
+    /// server without Vivecraft, as in Vivecraft.
     fn server_allows_crawling(&self) -> bool {
-        false
+        super::fnr_vivecraft_network::vivecraft_server_allows_crawling()
     }
     fn is_alive(&self) -> bool {
         self.alive()
@@ -708,7 +708,9 @@ impl CrawlWorld for BodyWorld<'_, '_> {
         }
     }
     /// No Vivecraft channel to send it on.
-    fn send_crawl_packet(&mut self, _crawling: bool) {}
+    fn send_crawl_packet(&mut self, crawling: bool) {
+        self.game.vivecraft_send_crawl(crawling);
+    }
     fn hmd_pivot_average_y(&self, seconds: f64) -> f64 {
         f64::from(self.hist.hmd_pivot.average_position(seconds, self.now).y)
     }
@@ -897,7 +899,10 @@ impl Game<'_> {
             base,
         };
 
-        // `VRPlayer.tick`'s climb tracker (before the jump tracker, as `VRPlayer.trackers`).
+        // `VRPlayer.tick`'s climb tracker (before the jump tracker, as `VRPlayer.trackers`),
+        // with the server's CLIMBING block list (network.rs).
+        (climb.serverblockmode, climb.blocklist) =
+            super::fnr_vivecraft_network::vivecraft_climb_blocks();
         climb.idle_tick(&mut w, &settings);
         match climb_world_pre.as_ref() {
             Some(climb_world_pre) if climb.is_active(&w, &settings) => {

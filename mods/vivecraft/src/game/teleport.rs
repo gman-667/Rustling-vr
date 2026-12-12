@@ -107,15 +107,24 @@ pub(in crate::game) fn vivecraft_teleport_tracker() -> Option<TeleportTracker> {
 }
 
 /// `VRPlayer.setTeleportOverride`.
-#[allow(dead_code, reason = "for keyToggleMovement, once it is bound")]
 pub(in crate::game) fn vivecraft_set_teleport_override(on: bool) {
     TELEPORT_OVERRIDE.store(on, Ordering::Relaxed);
 }
 
 /// `VRPlayer.isTeleportOverridden`.
-#[allow(dead_code, reason = "for keyToggleMovement, once it is bound")]
 pub(in crate::game) fn vivecraft_teleport_overridden() -> bool {
     TELEPORT_OVERRIDE.load(Ordering::Relaxed)
+}
+
+/// `VRPlayer.isTeleportEnabled()` from `isTeleportSupported()`: supported (or overridden), and
+/// standing only while free move is not forced (`forceStandingFreeMove`).
+fn teleport_enabled(supported: bool, settings: &VRSettings) -> bool {
+    let allowed = supported || TELEPORT_OVERRIDE.load(Ordering::Relaxed);
+    if settings.seated {
+        allowed
+    } else {
+        allowed && !settings.force_standing_free_move
+    }
 }
 
 /// Takes `swingTracker.disableSwing` as the teleport set it (0 when none), for the swing
@@ -314,22 +323,61 @@ impl Game<'_> {
         Some(data)
     }
 
-    /// Whether this level's server would take Vivecraft's teleport (`!noTeleportClient`):
-    /// Vivecraft's own integrated server does; a server without Vivecraft does not.
+    /// Whether this level's server takes Vivecraft's teleport (`!noTeleportClient`): it
+    /// answered the `vivecraft:data` VERSION (network.rs), as single player's integrated server
+    /// does.
     fn teleport_server_supported(&self) -> bool {
-        // Guess: single player (Starling's integrated server, "local") stands in for
-        // Vivecraft's integrated server, which has Vivecraft; any other server is taken to have
-        // no Vivecraft, as Starling speaks no `vivecraft:data` channel.
-        self.remote
-            .as_ref()
-            .is_none_or(|r| r.session.address == "local")
+        super::fnr_vivecraft_network::vivecraft_teleport_supported()
+    }
+
+    /// `VRPlayer.isTeleportEnabled()`: while it is not, the left trigger is
+    /// `keyTeleportFallback` (`updateTeleportKeys`), which walks forward (movement.rs).
+    pub(in crate::game) fn vivecraft_teleport_enabled(&self) -> bool {
+        teleport_enabled(self.teleport_server_supported(), &mod_vivecraft::settings::shared())
+    }
+
+    /// `vivecraft.key.toggleMovement` clicked (`MCVR.processBindings`; the radial menu can bind
+    /// it): seated, `seatedFreeMove` flips; else with teleport supported
+    /// `forceStandingFreeMove` flips; else the teleport override flips. Each says so in the
+    /// chat. Not saved (Vivecraft doesn't save here either). Guess: holding pick-block for 80
+    /// ticks, the other way in, is left out (no pick-block key in VR).
+    pub(in crate::game) fn vivecraft_toggle_movement(&mut self) {
+        use super::fnr_vivecraft_settings_page::{lang, lang_format};
+        let supported = self.teleport_server_supported();
+        let line = {
+            let mut settings = mod_vivecraft::settings::shared();
+            if settings.seated {
+                settings.seated_free_move = !settings.seated_free_move;
+            } else if supported {
+                settings.force_standing_free_move = !settings.force_standing_free_move;
+            }
+            if settings.seated || supported {
+                // Vivecraft names the mode by `seatedFreeMove` standing too.
+                let mode = if settings.seated_free_move {
+                    lang("vivecraft.options.freemove")
+                } else {
+                    lang("vivecraft.options.teleport")
+                };
+                lang_format("vivecraft.messages.movementmodeswitch", &[&mode])
+            } else if vivecraft_teleport_overridden() {
+                vivecraft_set_teleport_override(false);
+                lang("vivecraft.messages.teleportdisabled")
+            } else {
+                vivecraft_set_teleport_override(true);
+                lang("vivecraft.messages.teleportenabled")
+            }
+        };
+        log::info!("Vivecraft: toggle movement: {line}");
+        self.chat_line(horizon_client::text::Text::literal(line));
     }
 
     /// Vivecraft's `TeleportTracker`, once a client tick before the player moves
     /// (`VRPlayer.doTrackers`), then `updateTeleportDestinations`, which Vivecraft runs each
     /// frame (`GameRenderer`) while no screen is open.
     pub(in crate::game) fn vivecraft_teleport_tick(&mut self) {
-        let settings = mod_vivecraft::settings::shared().clone();
+        // `NetworkHelper.isLimitedSurvivalTeleport()` and the limits: the server's overrides.
+        let settings =
+            super::fnr_vivecraft_network::vivecraft_overridden(mod_vivecraft::settings::shared().clone());
         let poses = mcvr::room_poses();
         let buttons = mcvr::buttons();
         let mut guard = TELEPORT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -353,12 +401,7 @@ impl Game<'_> {
             state.free_move_current = true;
         }
         let supported = self.teleport_server_supported();
-        let allowed = supported || TELEPORT_OVERRIDE.load(Ordering::Relaxed);
-        let enabled = if settings.seated {
-            allowed
-        } else {
-            allowed && !settings.force_standing_free_move
-        };
+        let enabled = teleport_enabled(supported, &settings);
         let free_move = if settings.seated {
             settings.seated_free_move || !enabled
         } else {
@@ -430,8 +473,7 @@ impl Game<'_> {
                 beam_grow: t.vr_movement_style.beam_grow,
                 beam_half_width: t.vr_movement_style.beam_half_width,
                 texture_scroll_speed: t.vr_movement_style.texture_scroll_speed,
-                // Guess: as the tracker, `isLimitedSurvivalTeleport` is the setting (no server
-                // overrides it).
+                // `isLimitedSurvivalTeleport`, with the server's override (`settings` above).
                 limited: settings.vr_limited_survival_teleport && !may_fly,
             }
         });
@@ -504,16 +546,18 @@ impl TeleportWorld for TeleportGame<'_, '_> {
     fn muh_speed_factor(&self) -> f32 {
         self.game.teleport_block_factors().1
     }
-    /// No Vivecraft channel: the move goes in the ordinary movement packet.
+    /// `NetworkHelper.serverSupportsDirectTeleport` (network.rs).
     fn server_supports_direct_teleport(&self) -> bool {
-        false
+        super::fnr_vivecraft_network::vivecraft_server_supports_direct_teleport()
     }
     /// `LocalPlayer.chat`: a `/tp` while the server has no Vivecraft.
     fn chat(&mut self, message: &str) {
         self.game.send_signed_chat_input(message);
     }
-    /// Only with `server_supports_direct_teleport`, which is never.
-    fn set_teleported(&mut self) {}
+    /// `player.teleported = true`: the next position also goes as TELEPORT (network.rs).
+    fn set_teleported(&mut self) {
+        super::fnr_vivecraft_network::vivecraft_set_teleported();
+    }
     /// `Entity.moveTo`: the position, and where it was last tick with it (no lerp across).
     /// The movement packet sends it to the server.
     fn move_to(&mut self, pos: VrVec3) {

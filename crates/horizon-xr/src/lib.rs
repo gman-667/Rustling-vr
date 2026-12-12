@@ -650,8 +650,14 @@ impl Run {
         }
         // The right stick turns: Vivecraft's `vivecraft.key.rotateAxis` (oculus_defaults.json:
         // the right joystick's position, in-game bindings only), `MCVR.processBindings`. A
-        // turn right is Vivecraft's `worldRotation -= ...`, here the game's yaw growing.
-        let [x, y] = if screen_open { [0.0, 0.0] } else { self.controls.right_stick };
+        // turn right is Vivecraft's `worldRotation -= ...`, here the game's yaw growing. With
+        // the mod's hands reversed, the left stick (oculus_defaults_reversed.json).
+        let turn_stick = if self.controls.reverse_hands {
+            self.controls.left_stick
+        } else {
+            self.controls.right_stick
+        };
+        let [x, y] = if screen_open { [0.0, 0.0] } else { turn_stick };
         let now = std::time::Instant::now();
         let dt = self
             .turned_at
@@ -761,6 +767,8 @@ impl Run {
         self.increment = layout.turn_increment.filter(|i| i.is_finite() && *i >= 0.0);
         self.wanted_seated = layout.seated;
         self.steer = layout.steer;
+        self.controls.reverse_hands = layout.reverse_hands;
+        self.controls.pause_long_press = layout.pause_long_press;
         self.scale = layout.scale();
         let scale = self.scale;
         // The room height at the game's camera: the mod's (Vivecraft: the floor at the player's
@@ -1167,6 +1175,8 @@ impl Run {
             if let Some(layout) = ext::with(|e| e.layout(&frame)).flatten() {
                 self.wanted_seated = layout.seated;
                 self.steer = layout.steer;
+                self.controls.reverse_hands = layout.reverse_hands;
+                self.controls.pause_long_press = layout.pause_long_press;
                 self.backdrop.set_room(layout.menu_room);
                 if let Some(quad) = layout.gui
                     && quad.size.iter().all(|v| v.is_finite() && *v > 0.0)
