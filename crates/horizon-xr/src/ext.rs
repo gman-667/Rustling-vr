@@ -189,6 +189,10 @@ pub struct Layout {
     /// The pause button has a long press of the mod's (`Buttons::pause_long`; Vivecraft's
     /// `toggleKeyboard`), so the pause comes on a short press's release instead of at once.
     pub pause_long_press: bool,
+    /// Vivecraft's `renderScaleFactor`: each eye's pixel count over its base size (the larger
+    /// of the runtime's recommended size and the headset's panel), `sqrt` of it each way. 0 (or
+    /// less) reads as 1. A change makes the eyes' targets again, so it should change rarely.
+    pub render_scale: f32,
 }
 
 impl Layout {
@@ -196,6 +200,15 @@ impl Layout {
     pub fn scale(&self) -> f32 {
         if self.world_scale.is_finite() && self.world_scale > 0.0 {
             self.world_scale
+        } else {
+            1.0
+        }
+    }
+
+    /// `render_scale`, 1 when unset.
+    pub fn render_scale(&self) -> f32 {
+        if self.render_scale.is_finite() && self.render_scale > 0.0 {
+            self.render_scale
         } else {
             1.0
         }

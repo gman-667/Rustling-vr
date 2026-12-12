@@ -1,6 +1,43 @@
 use super::*;
 
+/// Vivecraft's patch of `Minecraft.continueAttack` (standing play): with the attack key up, or
+/// the crosshair off a block, `gameMode.stopDestroyBlock()` runs only `if (vrSettings.seated)`.
+/// A VR mod sets this while standing in a headset (Vivecraft's hands tick), so a break the
+/// trigger or a swing of the hand started keeps its progress between presses and swings, and
+/// the next `startDestroyBlock` on the same block goes on with it. Off: vanilla's stop.
+static KEEP_BREAK_ON_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Game<'_> {
+    /// See [`KEEP_BREAK_ON_RELEASE`].
+    pub(in crate::game) fn set_keep_break_on_release(keep: bool) {
+        KEEP_BREAK_ON_RELEASE.store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// `MultiPlayerGameMode.isDestroying()` (the running break), for a VR mod's swing tracker.
+    pub(in crate::game) fn remote_is_destroying(&self) -> bool {
+        self.remote
+            .as_ref()
+            .map_or(self.mining.is_some(), |r| r.is_destroying)
+    }
+    /// `MultiPlayerGameMode.startDestroyBlock` on the tick's block target alone, as Vivecraft's
+    /// `SwingTracker` calls it: no `startAttack` around it (no miss time, no entity, no swing
+    /// packet), and a break already running on the same block goes on instead of restarting
+    /// (`isDestroying && sameDestroyTarget`).
+    pub(in crate::game) fn remote_start_destroy_block(&mut self) -> bool {
+        #[cfg(feature = "xr")]
+        log::info!(
+            "Starling VR: startDestroyBlock (hand swing) pick {:?} destroying {:?} running {}",
+            self.pick().map(|h| h.pos),
+            self.remote.as_ref().and_then(|r| r.destroying.map(|(p, _, d)| (p, d))),
+            self.remote_is_destroying(),
+        );
+        self.with_interaction_swing_scope(|game| {
+            if game.pick().is_none() || game.spectator() {
+                return false;
+            }
+            game.remote_mining(true)
+        })
+    }
     /// Runs one interaction and restores the caller's swing policy afterwards, on every return path.
     fn with_interaction_swing_scope<R>(&mut self, action: impl FnOnce(&mut Self) -> R) -> R {
         let previous = self.remote.as_ref().map(|remote| remote.interaction_swing);
@@ -171,7 +208,15 @@ impl Game<'_> {
         self.remote_swing_packet();
         instant
     }
+    #[track_caller]
     pub(in crate::game) fn remote_start_attack(&mut self) -> bool {
+        // Starling VR (temporary): who starts each attack (the click queue's tick in
+        // remote/mod.rs, a VR mod's hands, the touch controls).
+        #[cfg(feature = "xr")]
+        log::info!(
+            "Starling VR: attack start from {}",
+            std::panic::Location::caller()
+        );
         self.with_interaction_swing_scope(Game::remote_start_attack_inner)
     }
     fn remote_continue_attack_inner(&mut self, down: bool) {
@@ -251,7 +296,8 @@ impl Game<'_> {
                 }
                 self.mining = None;
             }
-        } else {
+        } else if !KEEP_BREAK_ON_RELEASE.load(std::sync::atomic::Ordering::Relaxed) {
+            // (Vivecraft standing: no stop here, `KEEP_BREAK_ON_RELEASE`.)
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that
             // missed once a break stopped ends nothing, so the dig's accumulated progress stays
             // and goes on growing on the jumps that follow (#4124).

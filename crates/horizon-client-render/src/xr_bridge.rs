@@ -30,6 +30,10 @@ pub struct Eye {
     /// its place from the camera, in the game's axes. The held item and arm are drawn there
     /// (`hand_space`): this is Vivecraft's controller pose, OpenXR's aim pose.
     pub hands: [Option<([f32; 4], [f32; 3])>; 2],
+    /// The eye's picture in pixels (width, height): the headset's eye size (Vivecraft's
+    /// `framebufferEye0/1`, the runtime's recommended size times `renderScaleFactor`), which
+    /// the world is drawn at in place of the window's (the GUI's picture stays the window's).
+    pub size: [u32; 2],
 }
 
 /// Starling VR: where the game builds the `left` or right controller's first-person hand
@@ -344,13 +348,15 @@ pub(crate) fn world_triangles() -> Option<std::sync::Arc<Vec<WorldVertex>>> {
 pub trait XrFrames: Send {
     /// Whether this frame is drawn once per eye (the player is in the world, no screen open):
     /// then begins the headset's frame and returns the eyes, and the renderer draws the world
-    /// from each in turn (`set_eye` before each, `record` and `submitted` for each).
-    fn stereo(&mut self) -> Option<[Eye; 2]> {
+    /// from each in turn (`set_eye` before each, `record` and `submitted` for each), each at
+    /// `Eye::size`. `window`: the game's window (the GUI's picture), in pixels.
+    fn stereo(&mut self, _window: [u32; 2]) -> Option<[Eye; 2]> {
         None
     }
     /// The eye the next `record` draws.
     fn set_eye(&mut self, _eye: usize) {}
-    /// The frame's finished `image` (the size of the game's window, its format the window's) and
+    /// The frame's finished `image` (the size of the game's window, or of the eye in a stereo
+    /// frame (`Eye::size`), its format the window's) and
     /// the encoder that drew it, still open. Records whatever puts it into the headset's view and
     /// returns whether it did: only then does `submitted` follow.
     fn record(
@@ -395,7 +401,7 @@ pub(crate) fn record(
 }
 
 /// `XrFrames::stereo` of the installed frames: None with none.
-pub(crate) fn stereo() -> Option<[Eye; 2]> {
+pub(crate) fn stereo(window: [u32; 2]) -> Option<[Eye; 2]> {
     if !active() {
         return None;
     }
@@ -403,7 +409,7 @@ pub(crate) fn stereo() -> Option<[Eye; 2]> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
-        .and_then(|frames| frames.stereo())
+        .and_then(|frames| frames.stereo(window))
 }
 
 /// `XrFrames::set_eye` of the installed frames.

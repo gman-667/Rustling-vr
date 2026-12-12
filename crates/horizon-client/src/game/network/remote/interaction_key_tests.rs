@@ -344,3 +344,84 @@ fn no_interaction_listener_attack_mining_offhand_and_pick() {
         });
     }
 }
+
+/// Starling VR (Vivecraft standing): a held trigger, or a hand that swings at the same block
+/// again and again, mines it on. Vivecraft's `continueAttack` stops a break only seated, and
+/// `startDestroyBlock` on the block already being destroyed goes on with it, so presses that
+/// come and go every few ticks (a swing, a trigger that dips) still finish the break.
+#[test]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+fn vr_standing_break_survives_repeated_presses_on_the_same_block() {
+    for keep in [false, true] {
+        mod_platform::testing::with_mods(Vec::new().into(), || {
+            with_interaction_game(true, |game| {
+                game.set_mode_id(0);
+                let dirt = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:dirt")
+                    .unwrap();
+                game.world.set(0, 63, 0, dirt).unwrap();
+                game.world.set(0, 64, 0, dirt).unwrap();
+                game.forced_hit = Some(hit());
+                Game::set_keep_break_on_release(keep);
+                let mut broke = None;
+                for tick in 0..400 {
+                    // Pressed again every 6 ticks, let go the tick before.
+                    if tick % 6 == 0 {
+                        game.remote_start_attack();
+                    }
+                    game.remote_continue_attack(tick % 6 != 5);
+                    if game.res.facts().is_air(game.world.block(0, 64, 0)) {
+                        broke = Some(tick);
+                        break;
+                    }
+                }
+                Game::set_keep_break_on_release(false);
+                if keep {
+                    assert!(broke.is_some(), "the break went on between presses");
+                    // The swing tracker's start on the running break changes nothing.
+                } else {
+                    assert_eq!(broke, None, "vanilla: each release stops the break");
+                }
+            })
+        });
+    }
+}
+
+/// `remote_start_destroy_block` (Vivecraft's `SwingTracker` calling `startDestroyBlock`) on the
+/// block a held attack is already breaking leaves the progress alone.
+#[test]
+#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+fn vr_swing_start_on_the_running_break_keeps_its_progress() {
+    mod_platform::testing::with_mods(Vec::new().into(), || {
+        with_interaction_game(true, |game| {
+            game.set_mode_id(0);
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(0, 64, 0, stone).unwrap();
+            game.forced_hit = Some(hit());
+            game.remote_start_attack();
+            for _ in 0..10 {
+                game.remote_continue_attack(true);
+            }
+            let progress = |game: &Game<'_>| {
+                game.remote
+                    .as_ref()
+                    .and_then(|r| r.destroying.map(|(_, _, done)| done))
+            };
+            let before = progress(game).unwrap();
+            assert!(before > 0.0);
+            assert!(game.remote_is_destroying());
+            let sequence = game.remote.as_ref().unwrap().sequence;
+            game.remote_start_destroy_block();
+            assert_eq!(progress(game), Some(before));
+            assert_eq!(game.remote.as_ref().unwrap().sequence, sequence, "no new START");
+        })
+    });
+}

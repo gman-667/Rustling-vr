@@ -1279,6 +1279,15 @@ pub struct Renderer {
     xr_marks: Option<xr_marks::XrMarks>,
     xr_view_marks: crate::xr_bridge::ViewMarks,
     xr_in_block: bool,
+    /// Starling VR: the eyes' own targets (colour and depth at `Eye::size`, Vivecraft's eye
+    /// framebuffers), made again only when that size changes.
+    xr_eye_targets: Option<XrEyeTargets>,
+    /// Starling VR: while the eyes draw at their own size, the window's size and depth, which
+    /// the GUI's picture keeps (the HUD is laid out for the window).
+    xr_gui_size: Option<[u32; 2]>,
+    xr_gui_depth: Option<wgpu::TextureView>,
+    /// Starling VR: the eyes' size and the world's rendered size last logged.
+    xr_logged_scale: Option<([u32; 2], [u32; 2])>,
     /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
@@ -5434,6 +5443,10 @@ impl Renderer {
             xr_marks: None,
             xr_view_marks: Default::default(),
             xr_in_block: false,
+            xr_eye_targets: None,
+            xr_gui_size: None,
+            xr_gui_depth: None,
+            xr_logged_scale: None,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -8397,12 +8410,15 @@ impl Renderer {
         self.rt_sync(frame.camera);
         let scaled = self.screenshot_size();
         // Starling VR: in the world, the frame is drawn once per eye, each from the headset.
+        let window = [self.config.width, self.config.height];
         let eyes = (scaled.is_none() && !frame.title)
-            .then(crate::xr_bridge::stereo)
+            .then(|| crate::xr_bridge::stereo(window))
             .flatten();
         let rendered = match (scaled, eyes) {
             (Some(size), _) => self.draw_scaled_frame(frame, size),
             (None, Some(eyes)) => {
+                // Each eye at its own size (Vivecraft's eye framebuffers), not the window's.
+                let kept = self.xr_begin_eye_size(eyes[0].size);
                 // Vivecraft's SCOPER / SCOPEL passes come before the eyes' (its
                 // `getRenderPasses` order), so the eyes show this frame's views.
                 let mut rendered = self.draw_xr_scopes(frame, &eyes[0]).map(|()| false);
@@ -8441,6 +8457,7 @@ impl Renderer {
                 self.xr_panel = None;
                 self.xr_radial_panel = None;
                 self.xr_in_block = false;
+                self.xr_end_eye_size(kept);
                 rendered
             }
             (None, None) => self.draw_frame(frame, None, self.output),
@@ -10498,7 +10515,9 @@ impl Renderer {
             &mut self.uploads,
             &mut encoder,
             frame.hud,
-            [self.config.width, self.config.height],
+            // Starling VR: the HUD keeps the window's layout while the eyes draw at theirs.
+            self.xr_gui_size
+                .unwrap_or([self.config.width, self.config.height]),
         );
         if culling && let Some(cull) = &mut self.cull {
             cull.upload(
@@ -12900,6 +12919,82 @@ impl Renderer {
     }
 }
 impl Renderer {
+    /// Starling VR: the eyes draw at `size` (`Eye::size`: the headset's eye size, Vivecraft's
+    /// `framebufferEye0/1`) instead of the window's, as `draw_scaled_frame` draws a screenshot:
+    /// `config` says `size` for the eyes' frames, the offscreen target and depth are the eyes'
+    /// own (kept, made again only when `size` changes), and the GUI's picture keeps the window's
+    /// size and depth (`xr_gui_size`). None (nothing swapped) when `size` is the window's.
+    /// Undone by `xr_end_eye_size`.
+    fn xr_begin_eye_size(&mut self, size: [u32; 2]) -> Option<XrWindowKept> {
+        let window = [self.config.width, self.config.height];
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let size = size.map(|v| v.clamp(1, limit));
+        if size == window || size.contains(&1) || self.offscreen.is_none() {
+            self.xr_log_world_scale(window);
+            return None;
+        }
+        let format = self.config.format;
+        if !self
+            .xr_eye_targets
+            .as_ref()
+            .is_some_and(|t| t.size == size && t.format == format && t.usage == self.config.usage)
+        {
+            let mut config = self.config.clone();
+            [config.width, config.height] = size;
+            self.xr_eye_targets = Some(XrEyeTargets {
+                size,
+                format,
+                usage: config.usage,
+                offscreen: Self::offscreen_target(&self.device, &config),
+                depth: Self::depth(&self.device, &config),
+            });
+            log::info!(
+                "Starling VR: the eyes draw at {}x{} each (the window, which the GUI keeps, is {}x{})",
+                size[0],
+                size[1],
+                window[0],
+                window[1]
+            );
+        }
+        let targets = self.xr_eye_targets.as_ref()?;
+        let (offscreen, depth) = (targets.offscreen.clone(), targets.depth.clone());
+        let offscreen = std::mem::replace(&mut self.offscreen, Some(offscreen));
+        let depth = std::mem::replace(&mut self.depth, depth);
+        [self.config.width, self.config.height] = size;
+        self.xr_gui_size = Some(window);
+        self.xr_gui_depth = Some(depth.clone());
+        self.xr_log_world_scale(size);
+        Some(XrWindowKept { window, offscreen, depth })
+    }
+    /// The window's size and targets back after the eyes (`xr_begin_eye_size`).
+    fn xr_end_eye_size(&mut self, kept: Option<XrWindowKept>) {
+        let Some(kept) = kept else { return };
+        self.offscreen = kept.offscreen;
+        self.depth = kept.depth;
+        [self.config.width, self.config.height] = kept.window;
+        self.xr_gui_size = None;
+        self.xr_gui_depth = None;
+    }
+    /// Logs, once each time it changes, the size the world is really drawn at in each eye of
+    /// `eye` pixels: the Resolution Scale (or Dynamic Resolution's) and TAA upscaling's ratio
+    /// come on top of the eye's size.
+    fn xr_log_world_scale(&mut self, eye: [u32; 2]) {
+        let world = self.world_post.taa_render_size(eye);
+        if self.xr_logged_scale == Some((eye, world)) {
+            return;
+        }
+        self.xr_logged_scale = Some((eye, world));
+        log::info!(
+            "Starling VR: the world draws at {}x{} in each {}x{} eye ({:.0}% of its pixels across: resolution scale {:.0}%, upscaling {:.2}x)",
+            world[0],
+            world[1],
+            eye[0],
+            eye[1],
+            100.0 * world[0] as f32 / eye[0].max(1) as f32,
+            100.0 * self.world_post.scale,
+            self.world_post.upscale,
+        );
+    }
     /// Starling VR: Vivecraft's SCOPER / SCOPEL passes (`VRPassHelper`, `VRRenderer`'s
     /// telescope framebuffers). Each spyglass held up to an eye (`xr_bridge::scopes`) has the
     /// world drawn from its lens (`Matrix4f.perspective(70 / 8, 1, ...)`, a square picture) into
@@ -12953,6 +13048,7 @@ impl Renderer {
                 gui: None,
                 radial: None,
                 hands: [None; 2],
+                size: eye.size,
             });
         }
         for (hand, view) in views.iter().enumerate() {
@@ -13072,7 +13168,9 @@ impl Renderer {
         target: &wgpu::TextureView,
         projection: Mat4,
     ) {
-        let size = [self.config.width, self.config.height];
+        // The GUI's picture is the window's (its size and depth) while the eyes draw at theirs.
+        let size = self.xr_gui_size.unwrap_or([self.config.width, self.config.height]);
+        let gui_depth = self.xr_gui_depth.clone().unwrap_or_else(|| self.depth.clone());
         let format = self.output.frame.overlay_format;
         let end = frame.hud.vertices.len() as u32;
         // Vivecraft's radial menu: the vertices from `xr_radial_from` on, on its own quad.
@@ -13087,7 +13185,7 @@ impl Renderer {
                     encoder,
                     picture,
                     None,
-                    &self.depth,
+                    &gui_depth,
                     frame.hud,
                     size,
                     gui_end..end,
@@ -13115,7 +13213,7 @@ impl Renderer {
             encoder,
             picture,
             None,
-            &self.depth,
+            &gui_depth,
             frame.hud,
             size,
             0..gui_end,
@@ -13647,6 +13745,20 @@ impl Renderer {
         }
         readback
     }
+}
+/// Starling VR: the eyes' own colour and depth targets (`Renderer::xr_begin_eye_size`).
+struct XrEyeTargets {
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    offscreen: wgpu::Texture,
+    depth: wgpu::TextureView,
+}
+/// Starling VR: the window's size and targets while the eyes draw at theirs.
+struct XrWindowKept {
+    window: [u32; 2],
+    offscreen: Option<wgpu::Texture>,
+    depth: wgpu::TextureView,
 }
 /// Out-of-memory and validation error scopes, popped together: the first error either caught.
 struct GpuChecks {

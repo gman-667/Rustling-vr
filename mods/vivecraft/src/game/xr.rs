@@ -363,6 +363,8 @@ impl Extension for Vivecraft {
             // oculus_defaults.json: the pause button's `long` is `vivecraft.key.toggleKeyboard`
             // (the global set: menus too), which radial.rs reads.
             pause_long_press: true,
+            // `renderScaleFactor` (VRRenderer: the eye framebuffers at `sqrt` of it each way).
+            render_scale: self.settings.render_scale_factor,
         })
     }
 }

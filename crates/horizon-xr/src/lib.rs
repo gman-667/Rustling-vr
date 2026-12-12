@@ -75,6 +75,11 @@ struct Opened {
     blend: xr::EnvironmentBlendMode,
     /// The runtime draws cube layers: the menus' panorama backdrop (`backdrop`).
     cube: bool,
+    /// Each eye's recommended and largest size in pixels (`xrEnumerateViewConfigurationViews`).
+    recommended: [u32; 2],
+    max: [u32; 2],
+    /// XR_FB_display_refresh_rate is on.
+    refresh: bool,
 }
 
 fn leak_names(list: &str) -> Vec<&'static CStr> {
@@ -104,6 +109,8 @@ fn open() -> Result<Opened, String> {
     extensions.fb_render_model = available.fb_render_model;
     // The menus' panorama around the player, where the runtime can draw a cube.
     extensions.khr_composition_layer_cube = available.khr_composition_layer_cube;
+    // The display's refresh rate, where the runtime lets it be read and asked for (Quest).
+    extensions.fb_display_refresh_rate = available.fb_display_refresh_rate;
     let instance = entry
         .create_instance(
             &xr::ApplicationInfo {
@@ -121,6 +128,25 @@ fn open() -> Result<Opened, String> {
     let system = instance
         .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
         .map_err(|e| format!("headset: {e}"))?;
+    // Each eye's size: the runtime's recommended one (Vivecraft's `getRenderTextureSizes`,
+    // OpenVR's recommended target size) and the most it takes.
+    let views = instance
+        .enumerate_view_configuration_views(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .map_err(|e| format!("eye sizes: {e}"))?;
+    let view = views.first().ok_or("the runtime has no eyes")?;
+    let recommended = [view.recommended_image_rect_width, view.recommended_image_rect_height];
+    let max = [view.max_image_rect_width, view.max_image_rect_height];
+    let name = instance
+        .system_properties(system)
+        .map(|p| p.system_name)
+        .unwrap_or_default();
+    log::info!(
+        "Starling VR: {name}: eyes {}x{} recommended, {}x{} at most",
+        recommended[0],
+        recommended[1],
+        max[0],
+        max[1]
+    );
     let blend = instance
         .enumerate_environment_blend_modes(system, xr::ViewConfigurationType::PRIMARY_STEREO)
         .map_err(|e| format!("blend modes: {e}"))?
@@ -154,6 +180,9 @@ fn open() -> Result<Opened, String> {
         system,
         blend,
         cube: available.khr_composition_layer_cube,
+        recommended,
+        max,
+        refresh: available.fb_display_refresh_rate,
     })
 }
 
@@ -217,6 +246,10 @@ struct Run {
     scale: f32,
     /// The last layout's `ext::Layout::turn_increment`.
     increment: Option<f32>,
+    /// The last layout's `ext::Layout::render_scale` (Vivecraft's `renderScaleFactor`).
+    render_scale: f32,
+    /// The eyes' size last logged (`eye_size`).
+    eye_logged: Option<[u32; 2]>,
     /// The body's motions: real jumps and crouches (Vivecraft's JumpTracker and SneakTracker).
     /// Only without a VR mod: a mod (Vivecraft) runs its own trackers.
     body: body::Body,
@@ -327,6 +360,8 @@ impl Bridge {
             anchor: None,
             scale: 1.0,
             increment: None,
+            render_scale: 1.0,
+            eye_logged: None,
             body: body::Body::default(),
             default_gui: None,
             backdrop: backdrop::Backdrop::new(o.cube),
@@ -348,7 +383,12 @@ impl Bridge {
                     match state {
                         xr::SessionState::READY => {
                             match run.session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
-                                Ok(_) => run.running = true,
+                                Ok(_) => {
+                                    run.running = true;
+                                    if self.opened.refresh {
+                                        refresh_rate(&run.session);
+                                    }
+                                }
                                 Err(e) => log::warn!("Starling VR: begin: {e}"),
                             }
                         }
@@ -398,7 +438,7 @@ struct StereoFrame {
 }
 
 impl XrFrames for Bridge {
-    fn stereo(&mut self) -> Option<[xr_bridge::Eye; 2]> {
+    fn stereo(&mut self, window: [u32; 2]) -> Option<[xr_bridge::Eye; 2]> {
         let run = self.run.as_mut()?;
         if !run.running {
             input::set_head_look(None);
@@ -408,7 +448,24 @@ impl XrFrames for Bridge {
             return None;
         }
         let blend = self.opened.blend;
-        match run.begin_stereo(blend) {
+        let o = &self.opened;
+        let eye = eye_size(o.recommended, o.max, window, run.render_scale);
+        if run.eye_logged != Some(eye) {
+            run.eye_logged = Some(eye);
+            log::info!(
+                "Starling VR: eye size {}x{} (recommended {}x{}, at most {}x{}, window {}x{}, render scale {:.2})",
+                eye[0],
+                eye[1],
+                o.recommended[0],
+                o.recommended[1],
+                o.max[0],
+                o.max[1],
+                window[0],
+                window[1],
+                run.render_scale
+            );
+        }
+        match run.begin_stereo(blend, window, eye) {
             Ok(eyes) => eyes,
             Err(err) => {
                 log::warn!("Starling VR: stereo frame: {err}");
@@ -555,9 +612,12 @@ fn quad_ahead(head: xr::Posef, distance: f32, drop: f32, width: f32, aspect: f32
 impl Run {
     /// Begins a stereo frame: waits for the headset, turns the view, reads the controllers and
     /// locates the eyes, in the game's world axes.
+    /// `window`: the game's window, the GUI's picture; `eye_size`: each eye's (`eye_size`).
     fn begin_stereo(
         &mut self,
         blend: xr::EnvironmentBlendMode,
+        window: [u32; 2],
+        eye_size: [u32; 2],
     ) -> xr::Result<Option<[xr_bridge::Eye; 2]>> {
         // A frame left begun (a draw that failed between the eyes) ends first.
         if let Some(frame) = self.stereo_frame.take() {
@@ -576,10 +636,8 @@ impl Run {
         // A screen over the world goes on a quad in the room, and the right hand's ray on it is
         // the mouse: where a VR mod says (`ext`), else where it opened.
         let screen_open = !input::world_view();
-        let pixels = self
-            .stereo
-            .as_ref()
-            .map_or([4128, 2208], |s| [s.eyes[0].width, s.eyes[0].height]);
+        // The GUI's picture is the window's (the eyes have their own size, `eye_size`).
+        let pixels = window;
         let aspect = pixels[1] as f32 / pixels[0].max(1) as f32;
         let head_now = self.view.locate(&self.local, time).ok().filter(|h| {
             h.location_flags.contains(
@@ -770,6 +828,8 @@ impl Run {
         self.controls.reverse_hands = layout.reverse_hands;
         self.controls.pause_long_press = layout.pause_long_press;
         self.scale = layout.scale();
+        // The eyes' size from the next frame on (rare: a change makes their swapchains again).
+        self.render_scale = layout.render_scale();
         let scale = self.scale;
         // The room height at the game's camera: the mod's (Vivecraft: the floor at the player's
         // feet, so the camera is as high over them as the head over the floor, times the
@@ -838,6 +898,7 @@ impl Run {
                 radial: layout.overlay.map(|quad| panel(view, &quad, None)),
                 gui: layout.gui.map(|quad| panel(view, &quad, cursor)),
                 hands: hand_poses,
+                size: eye_size,
             }
         });
         // Where the head looks, as the game's yaw and pitch, for the player to face it.
@@ -1348,6 +1409,59 @@ impl Run {
             height,
         });
         Ok(())
+    }
+}
+
+/// Each eye's size in pixels, as Vivecraft sizes its eye framebuffers (`VRRenderer.setupRenderConfiguration`:
+/// the runtime's recommended size, times `sqrt(renderScaleFactor)` each way: the factor counts
+/// pixels), at most the runtime's `max`.
+///
+/// Guess: the size `renderScaleFactor` 1 stands for is the larger of the recommended one and the
+/// headset's own panel per eye, so the default draws every panel pixel. Meta's runtime
+/// recommends less than the panel (Guess: about 1680x1760 on a Quest 3, whose panels are 2064x2208
+/// each); SteamVR's recommended size, which Vivecraft reads, is about the panel's at 100%. The
+/// panel is read off the game's Android window, which on a Quest is both panels side by side
+/// (4128x2208 on a Quest 3, 3664x1920 on a Quest 2): half its width, its height, when it is wider
+/// than tall.
+fn eye_size(recommended: [u32; 2], max: [u32; 2], window: [u32; 2], render_scale: f32) -> [u32; 2] {
+    let panel = if window[0] > window[1] {
+        [window[0] / 2, window[1]]
+    } else {
+        [0, 0]
+    };
+    let factor = render_scale.max(0.01).sqrt();
+    std::array::from_fn(|i| {
+        let base = recommended[i].max(panel[i]).max(1) as f32;
+        let limit = if max[i] > 0 { max[i] } else { u32::MAX };
+        ((base * factor).ceil() as u32).clamp(16, limit.max(16))
+    })
+}
+
+/// The display refresh rate to ask for (XR_FB_display_refresh_rate). Guess: 72 Hz, the Quest's
+/// lowest and its default: the game draws its eyes near 35 a second, so a higher rate only
+/// leaves more frames to the runtime's reprojection. Vivecraft has no setting for it (SteamVR's).
+const REFRESH_RATE: f32 = 72.0;
+
+/// Logs the rates the display offers and asks for `REFRESH_RATE` where it is one of them.
+fn refresh_rate(session: &xr::Session<xr::Vulkan>) {
+    let rates = match session.enumerate_display_refresh_rates() {
+        Ok(rates) => rates,
+        Err(err) => {
+            log::warn!("Starling VR: refresh rates: {err}");
+            return;
+        }
+    };
+    let now = session.get_display_refresh_rate().ok();
+    log::info!("Starling VR: display refresh rates {rates:?} Hz, now {now:?}");
+    if now.is_some_and(|hz| (hz - REFRESH_RATE).abs() < 0.5) {
+        return;
+    }
+    match rates.iter().find(|hz| (**hz - REFRESH_RATE).abs() < 0.5) {
+        Some(&hz) => match session.request_display_refresh_rate(hz) {
+            Ok(()) => log::info!("Starling VR: asked for {hz} Hz"),
+            Err(err) => log::warn!("Starling VR: {hz} Hz: {err}"),
+        },
+        None => log::info!("Starling VR: no {REFRESH_RATE} Hz among the display's rates"),
     }
 }
 

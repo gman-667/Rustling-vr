@@ -43,8 +43,8 @@ pub(super) fn observe(
         }
     }
     // Dynamic Resolution: gentle while a shader pack runs (its history starts over at each
-    // change), quick for Horizon's own renderer.
-    if g.dynamic_resolution {
+    // change), quick for Horizon's own renderer. Starling VR: not on a headset (`world_scale`).
+    if g.dynamic_resolution && !headset() {
         let pace = if r.shader_pack_kind().is_some() {
             Pace::Gentle
         } else {
@@ -60,10 +60,18 @@ pub(super) fn observe(
     }
 }
 
+/// Starling VR: a headset takes the frames.
+fn headset() -> bool {
+    horizon_client_render::xr_bridge::active()
+}
+
 /// The world's resolution scale in percent: Dynamic Resolution's where it is on, else the
-/// setting's.
+/// setting's. Starling VR: on a headset always the setting's. Dynamic Resolution aims at the
+/// flat screen's `target_fps` from the time of a frame that draws both eyes, which a headset
+/// never meets, so it would hold the eyes at its floor; the player's own Resolution Scale and
+/// upscaling still apply (Vivecraft has neither: its eyes draw at `renderScaleFactor`).
 pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
-    if g.dynamic_resolution {
+    if g.dynamic_resolution && !headset() {
         dynamic.scale(g.resolution_scale)
     } else {
         g.resolution_scale

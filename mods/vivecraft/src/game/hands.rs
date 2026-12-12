@@ -304,6 +304,9 @@ impl Game<'_> {
         let mut guard = HANDS.lock().unwrap_or_else(PoisonError::into_inner);
         let hands = guard.get_or_insert_with(Hands::default);
         let mut settings = mod_vivecraft::settings::shared().clone();
+        // Vivecraft's `Minecraft.continueAttack` patch: standing, letting go of the attack key
+        // (or looking off the block) doesn't `stopDestroyBlock`; only seated it does.
+        Game::set_keep_break_on_release(!settings.seated && horizon_xr::head_look().is_some());
         // Guess: Starling has no mixed-reality capture, so no third-person camera model to
         // grab (the interact tracker's `inCamera`).
         settings.mixed_reality_render_camera_model = false;
@@ -807,10 +810,10 @@ impl SwingGame for VrGame<'_, '_> {
     }
     fn start_destroy_block(&mut self, pos: IVec3, face: VrDirection) {
         let hit = face_hit(pos, face);
-        // Guess: the game's start of an attack on that block (`startAttack`'s block case,
-        // which also swings the hand and sends the swing).
+        // `MultiPlayerGameMode.startDestroyBlock` itself (not `Minecraft.startAttack`): a break
+        // already running on that block goes on, else it starts; no swing packet.
         self.game.vr_hands_targeted(Some(hit), None, |g| {
-            g.remote_start_attack();
+            g.remote_start_destroy_block();
         });
     }
     fn continue_destroy_block(&mut self, pos: IVec3, face: VrDirection) -> bool {
@@ -822,8 +825,8 @@ impl SwingGame for VrGame<'_, '_> {
         self.game.mining.is_some()
     }
     fn is_hitting_block(&self) -> bool {
-        // Guess: `isDestroying` is the game's running break.
-        self.game.mining.is_some()
+        // `isDestroying`: the game's running break.
+        self.game.remote_is_destroying()
     }
     fn set_block_hit_delay(&mut self, delay: i32) {
         self.game.remote_set_destroy_delay(delay);
