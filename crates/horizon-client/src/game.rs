@@ -8705,7 +8705,10 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
-        let camera_effects = fov::camera_effects_enabled(title, self.studio.flying());
+        // Starling VR: the headset's eyes are the view; a bob, hurt tilt or nausea spin on top
+        // of them warps the world against the head (Vivecraft turns them off in VR).
+        let camera_effects = fov::camera_effects_enabled(title, self.studio.flying())
+            && !horizon_client_render::xr_bridge::active();
         let bob = if !camera_effects {
             glam::Mat4::IDENTITY
         } else {
