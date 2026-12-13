@@ -233,7 +233,13 @@ impl Game<'_> {
             self.captured =
                 capture && self.input_mode == horizon_client::input_mode::InputMode::KeyboardMouse;
             self.capture_mode = None;
-            if self.captured != was_grabbed {
+            // Starling VR: no Android pointer capture on the headset (there is no mouse; the
+            // laser is the pointer), so no capture loss can come back and close the world view.
+            #[cfg(feature = "xr")]
+            let headset = horizon_xr::headset_active();
+            #[cfg(not(feature = "xr"))]
+            let headset = false;
+            if self.captured != was_grabbed && !headset {
                 crate::android::capture_pointer(self.captured);
             }
         }

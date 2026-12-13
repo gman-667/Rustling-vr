@@ -263,6 +263,8 @@ pub(crate) struct Controls {
     /// The last layout's `ext::Layout::reverse_hands` and `pause_long_press`.
     pub(crate) reverse_hands: bool,
     pub(crate) pause_long_press: bool,
+    /// The last layout's `ext::Layout::pause_button_mod`: the pause button sends no Start.
+    pub(crate) pause_button_mod: bool,
     /// The pause button: when it went down (with `pause_long_press`), whether that press is
     /// long already, and the frames left of a short press's pause.
     pause_held: Option<std::time::Instant>,
@@ -273,10 +275,31 @@ pub(crate) struct Controls {
     left_down: bool,
     right_down: bool,
     middle_down: bool,
+    /// The GUI's left, right and middle click buttons as they were last frame (for their
+    /// presses' edges).
+    gui_raw: [bool; 3],
     /// The right stick's wheel on menus: the notch it is on, and when it last scrolled.
     wheel: (i8, Option<std::time::Instant>),
     triggers: [bool; 2],
     squeezes: [bool; 2],
+    /// Whether the game was in the world last frame (None before the first).
+    last_world: Option<bool>,
+    /// The buttons held as the game went between the world and a screen ([`HeldOver`] bits):
+    /// they read as up until let go.
+    held_over: u16,
+}
+
+/// Bits of `Controls::held_over`.
+struct HeldOver;
+impl HeldOver {
+    const TRIGGER: [u16; 2] = [1 << 0, 1 << 1];
+    const SQUEEZE: [u16; 2] = [1 << 2, 1 << 3];
+    const A: u16 = 1 << 4;
+    const B: u16 = 1 << 5;
+    const X: u16 = 1 << 6;
+    const Y: u16 = 1 << 7;
+    const MENU: u16 = 1 << 8;
+    const CLICK: [u16; 2] = [1 << 9, 1 << 10];
 }
 
 impl Controls {
@@ -359,15 +382,19 @@ impl Controls {
             left_stick: [0.0; 2],
             reverse_hands: false,
             pause_long_press: false,
+            pause_button_mod: false,
             pause_held: None,
             pause_long: false,
             pause_pulse: 0,
             left_down: false,
             right_down: false,
             middle_down: false,
+            gui_raw: [false; 3],
             wheel: (0, None),
             triggers: [false; 2],
             squeezes: [false; 2],
+            last_world: None,
+            held_over: 0,
         })
     }
 
@@ -426,7 +453,7 @@ impl Controls {
                 .map(|s| s.is_active && s.current_state)
         };
         let [left, right] = self.hands;
-        let trigger = [f32_of(&self.trigger, left)?, f32_of(&self.trigger, right)?];
+        let mut trigger = [f32_of(&self.trigger, left)?, f32_of(&self.trigger, right)?];
         let squeeze = [f32_of(&self.squeeze, left)?, f32_of(&self.squeeze, right)?];
         let stick = [left, right].map(|hand| {
             self.stick
@@ -442,7 +469,7 @@ impl Controls {
         });
         self.right_stick = stick[1];
         self.left_stick = stick[0];
-        let clicks = [
+        let mut clicks = [
             bool_of(&self.stick_click, left)?,
             bool_of(&self.stick_click, right)?,
         ];
@@ -488,7 +515,63 @@ impl Controls {
         let mut on_window = None;
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
-        let [a, b, x, y, menu] = [a?, b?, x?, y?, menu?];
+        let [mut a, mut b, mut x, mut y, mut menu] = [a?, b?, x?, y?, menu?];
+        // Vivecraft's `GuiHandler.onScreenChanged(.., unpressKeys)` sets
+        // `ignorePressesNextFrame`: an action only presses on a change (`isButtonChanged`), so a
+        // button held as a screen opens or closes does nothing until it is let go and pressed
+        // again (the A that opened a chest doesn't right-click its slot, the trigger that
+        // clicked Back to Game doesn't attack). Guess: every button, both ways.
+        {
+            let mut bits = 0u16;
+            for hand in 0..2 {
+                if self.triggers[hand] {
+                    bits |= HeldOver::TRIGGER[hand];
+                }
+                if self.squeezes[hand] {
+                    bits |= HeldOver::SQUEEZE[hand];
+                }
+                if clicks[hand] {
+                    bits |= HeldOver::CLICK[hand];
+                }
+            }
+            for (on, bit) in [
+                (a, HeldOver::A),
+                (b, HeldOver::B),
+                (x, HeldOver::X),
+                (y, HeldOver::Y),
+                (menu, HeldOver::MENU),
+            ] {
+                if on {
+                    bits |= bit;
+                }
+            }
+            if self.last_world.is_some_and(|was| was != world) {
+                self.held_over = bits;
+                if bits != 0 {
+                    log::info!("Starling VR: buttons held over a screen change ignored until let go ({bits:#x})");
+                }
+            }
+            self.last_world = Some(world);
+            self.held_over &= bits;
+            let over = |bit: u16| self.held_over & bit != 0;
+            for hand in 0..2 {
+                if over(HeldOver::TRIGGER[hand]) {
+                    self.triggers[hand] = false;
+                    trigger[hand] = 0.0;
+                }
+                if over(HeldOver::SQUEEZE[hand]) {
+                    self.squeezes[hand] = false;
+                }
+                if over(HeldOver::CLICK[hand]) {
+                    clicks[hand] = false;
+                }
+            }
+            a &= !over(HeldOver::A);
+            b &= !over(HeldOver::B);
+            x &= !over(HeldOver::X);
+            y &= !over(HeldOver::Y);
+            menu &= !over(HeldOver::MENU);
+        }
         // The pause button: Y, B with the mod's hands reversed (oculus_defaults_reversed.json's
         // `vivecraft.key.ingameMenuButton` on the right B). With a long press of the mod's
         // (Vivecraft's `toggleKeyboard`, the same button's `long`), SteamVR's click comes only
@@ -539,8 +622,12 @@ impl Controls {
         // and grips, so the game's attack, use and hotbar keys don't see them.
         let overlay = crate::ext::with(|e| e.overlay_up()).unwrap_or(false);
         let screen_gui = !world && gui.is_some();
+        // The hand that points and clicks on menus: the right one, the left with a mod's
+        // `reverse_hands` (Vivecraft's controller 0 with `reverseHands`).
+        let main = if self.reverse_hands && crate::ext::has_extension() { 0 } else { 1 };
+        let off = 1 - main;
         if screen_gui && let Some(gui) = gui.as_mut() {
-            self.pointing = 1;
+            self.pointing = main;
             if let Some(at) = gui(&hands) {
                 let moved = self
                     .cursor
@@ -551,9 +638,9 @@ impl Controls {
                 }
                 on_window = Some(at);
             }
-        } else if !world && let Some(aim) = hands[1] {
+        } else if !world && let Some(aim) = hands[main] {
             // QuestCraft points with the main (right) hand only.
-            self.pointing = 1;
+            self.pointing = main;
             self.scene.laser = Some((self.pointing, 3.0, false));
             if let Some(panel) = panel
                 && let Some((uv, distance)) = math::hit(aim, panel, size)
@@ -574,24 +661,43 @@ impl Controls {
                 on_window = Some(at);
             }
         }
-        // Its trigger and grip click on the window; let go anywhere.
-        // QuestCraft's GUI clicks: right trigger, A, right grip.
+        // Vivecraft's `/actions/gui` (oculus_defaults.json): the main hand's trigger left-clicks,
+        // its A (X on the left hand) right-clicks and its grip middle-clicks; the off hand's
+        // grip is Shift. With `reverseHands` (oculus_defaults_reversed.json) the left hand is
+        // the main one. Without a mod the right hand is, as QuestCraft's.
+        let main_primary = if main == 1 { a } else { x };
         let (left_click, right_click, middle_click) = if world {
             (false, false, false)
         } else {
-            (self.triggers[1], a, self.squeezes[1])
+            (self.triggers[main], main_primary, self.squeezes[main])
         };
-        if left_click != self.left_down && (!left_click || on_window.is_some()) {
-            self.left_down = left_click;
-            events.push(Pointer::Left(left_click));
+        // GuiHandler.processBindingsGui: a click presses only as it goes down with the pointer
+        // on the screen (`consumeClick() && mc.screen != null && flag`): one pressed off it
+        // (on the mod's keyboard, say) is used up, so the pointer coming onto the screen with
+        // it held doesn't press; the release goes out anywhere.
+        let pressed = [left_click, right_click, middle_click];
+        let rising = [0, 1, 2].map(|i| pressed[i] && !self.gui_raw[i]);
+        self.gui_raw = pressed;
+        if rising[0] && on_window.is_some() && !self.left_down {
+            self.left_down = true;
+            events.push(Pointer::Left(true));
+        } else if !left_click && self.left_down {
+            self.left_down = false;
+            events.push(Pointer::Left(false));
         }
-        if right_click != self.right_down && (!right_click || on_window.is_some()) {
-            self.right_down = right_click;
-            events.push(Pointer::Right(right_click));
+        if rising[1] && on_window.is_some() && !self.right_down {
+            self.right_down = true;
+            events.push(Pointer::Right(true));
+        } else if !right_click && self.right_down {
+            self.right_down = false;
+            events.push(Pointer::Right(false));
         }
-        if middle_click != self.middle_down && (!middle_click || on_window.is_some()) {
-            self.middle_down = middle_click;
-            events.push(Pointer::Middle(middle_click));
+        if rising[2] && on_window.is_some() && !self.middle_down {
+            self.middle_down = true;
+            events.push(Pointer::Middle(true));
+        } else if !middle_click && self.middle_down {
+            self.middle_down = false;
+            events.push(Pointer::Middle(false));
         }
         // The right stick's discrete scroll (`vivecraft.key.guiscrollaxis`, `scroll_mode`
         // discrete): a line as it tips, then one every 150 ms while it stays tipped. Guess: the
@@ -600,9 +706,9 @@ impl Controls {
         // off the menus.
         let notch = if world {
             0
-        } else if stick[1][1] > 0.6 {
+        } else if stick[main][1] > 0.6 {
             1
-        } else if stick[1][1] < -0.6 {
+        } else if stick[main][1] < -0.6 {
             -1
         } else {
             0
@@ -617,7 +723,7 @@ impl Controls {
             events.push(Pointer::Wheel(f32::from(notch)));
         }
         // `vivecraft.key.guiShift`: the left grip holds Shift on a menu ([`gui_shift`]).
-        GUI_SHIFT.store(!world && self.squeezes[0], std::sync::atomic::Ordering::Relaxed);
+        GUI_SHIFT.store(!world && self.squeezes[off], std::sync::atomic::Ordering::Relaxed);
         // The pad: the in-game layout only (the menus are the pointer's).
         let grip = |hand: usize| self.squeezes[hand];
         let (axes, buttons) = if world {
@@ -640,7 +746,9 @@ impl Controls {
                 // B is Vivecraft's radial menu (`vivecraft.key.radialmenu`), on the game's side.
                 // (B with the mod's hands reversed; on a short press's release with its long
                 // press.)
-                (Button::Start, pause || menu),
+                // With `pause_button_mod` the mod does the pause button's click (Vivecraft's
+                // `keyMenuButton`: a press that closes its radial menu or keyboard doesn't pause).
+                (Button::Start, (pause && !self.pause_button_mod) || menu),
                 (Button::LeftBumper, grip(0) && !overlay),
                 (Button::RightBumper, grip(1) && !overlay),
                 (Button::RightStick, clicks[1]),

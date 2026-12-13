@@ -189,6 +189,10 @@ pub struct Layout {
     /// The pause button has a long press of the mod's (`Buttons::pause_long`; Vivecraft's
     /// `toggleKeyboard`), so the pause comes on a short press's release instead of at once.
     pub pause_long_press: bool,
+    /// The mod does the pause button's click itself (Vivecraft's `keyMenuButton`: it closes the
+    /// mod's radial menu or keyboard first, else pauses), so the VR layer's pad sends no Start
+    /// for it. The left menu button still pauses.
+    pub pause_button_mod: bool,
     /// Vivecraft's `renderScaleFactor`: each eye's pixel count over its base size (the larger
     /// of the runtime's recommended size and the headset's panel), `sqrt` of it each way. 0 (or
     /// less) reads as 1. A change makes the eyes' targets again, so it should change rarely.

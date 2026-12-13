@@ -1028,6 +1028,15 @@ mod input {
             _ => return None,
         };
         if let Some(button) = pad::pad_key(source, code) {
+            // Starling VR: Android's own copy of the Touch controllers (a gamepad, vendor
+            // 0x2833) is not read on the headset; OpenXR reads them (`XR_PAD`). It made itself
+            // the active pad on each press, so a menu's laser click was also a pad press.
+            // Guess: any other pad paired to the headset is dropped too (no controller mode
+            // in VR).
+            #[cfg(feature = "xr")]
+            if horizon_xr::headset_active() {
+                return Some(InputStatus::Handled);
+            }
             let mut pads = PADS.lock().unwrap_or_else(|e| e.into_inner());
             pads.key(key.device_id(), button, down);
             return Some(InputStatus::Handled);
@@ -1042,6 +1051,11 @@ mod input {
     fn motion_input(motion: &MotionEvent<'_>) -> Option<InputStatus> {
         let source: u32 = motion.source().into();
         if pad::joystick(source) {
+            // Starling VR: as in `key_input`, the headset's controllers are OpenXR's alone.
+            #[cfg(feature = "xr")]
+            if horizon_xr::headset_active() {
+                return Some(InputStatus::Handled);
+            }
             if motion.pointer_count() > 0 {
                 let pointer = motion.pointer_at_index(0);
                 let axis = |a| pointer.axis_value(a);

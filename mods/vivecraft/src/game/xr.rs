@@ -145,6 +145,8 @@ pub struct Vivecraft {
     open_frames: u32,
     /// When the seated keyhole turn was last read, for its rate.
     turned_at: Option<std::time::Instant>,
+    /// The last buttons were in a world with no screen (`ext::Buttons::ingame`).
+    ingame: bool,
 }
 
 /// The game's screen kind as `GuiHandler.onScreenChanged`'s `instanceof` checks see it.
@@ -221,6 +223,7 @@ impl Extension for Vivecraft {
             self.reset = true;
             log::info!("Vivecraft: origin reset");
         }
+        self.ingame = b.ingame;
         mcvr::publish_buttons(mcvr::Buttons {
             // A menu's trigger is the pointer's, except over Vivecraft's own overlay (the
             // keyboard, drawn on the radial's quad), which only the mod hit-tests.
@@ -256,9 +259,12 @@ impl Extension for Vivecraft {
         // (`keyVRInteract`, priority 5 over the in-game set: no attack while it owns the
         // trigger). The right trigger and grip are the only ones the in-game pad maps there.
         // So does the Climb Claws grab (`keyClimbeyGrab`, the contextual set) while enabled.
+        // On a screen only the overlay counts (the trackers' last tick may be stale there, and
+        // the VR layer keeps the menu's left click off while it is up).
         mcvr::radial_quad().is_some()
-            || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
-            || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0)
+            || (self.ingame
+                && (super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
+                    || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0)))
     }
 
     fn layout(&mut self, frame: &ext::Frame) -> Option<ext::Layout> {
@@ -366,6 +372,9 @@ impl Extension for Vivecraft {
             // oculus_defaults.json: the pause button's `long` is `vivecraft.key.toggleKeyboard`
             // (the global set: menus too), which radial.rs reads.
             pause_long_press: true,
+            // `keyMenuButton` is MCVR.processBindings' (radial.rs): it closes the radial menu or
+            // the keyboard first, and only else pauses (Escape).
+            pause_button_mod: true,
             // `renderScaleFactor` (VRRenderer: the eye framebuffers at `sqrt` of it each way).
             render_scale: self.settings.render_scale_factor,
         })

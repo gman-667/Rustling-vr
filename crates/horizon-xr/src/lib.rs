@@ -34,6 +34,17 @@ pub use input::{
     room_offset, set_world_view, take_pointer,
 };
 
+/// The headset is on: [`start`] found a runtime and the session did not fail ([`headset_active`]).
+static HEADSET: AtomicBool = AtomicBool::new(false);
+
+/// Starling VR plays on the headset: [`start`] succeeded and the session has not failed. The game
+/// then plays with the controllers through OpenXR only (its pad and mouse pointer here): it keeps
+/// one input mode (the mouse's), never a controller mode, and Android's own copy of the Touch
+/// controllers (a gamepad, vendor 0x2833) is not read.
+pub fn headset_active() -> bool {
+    HEADSET.load(Ordering::Relaxed)
+}
+
 /// A re-centre asked for ([`reset_origin`]), for the next frame.
 static RESET_ORIGIN: AtomicBool = AtomicBool::new(false);
 
@@ -55,6 +66,7 @@ pub fn start() -> bool {
     match open() {
         Ok(opened) => {
             log::info!("Starling VR: OpenXR is ready; the game shows on a floating window");
+            HEADSET.store(true, Ordering::Relaxed);
             xr_bridge::install(Box::new(Bridge {
                 opened,
                 run: None,
@@ -495,6 +507,7 @@ impl XrFrames for Bridge {
                 Err(err) => {
                     log::error!("Starling VR: {err}; no VR frames");
                     self.failed = true;
+                    HEADSET.store(false, Ordering::Relaxed);
                     return false;
                 }
             }
@@ -827,6 +840,7 @@ impl Run {
         self.steer = layout.steer;
         self.controls.reverse_hands = layout.reverse_hands;
         self.controls.pause_long_press = layout.pause_long_press;
+        self.controls.pause_button_mod = layout.pause_button_mod;
         self.scale = layout.scale();
         // The eyes' size from the next frame on (rare: a change makes their swapchains again).
         self.render_scale = layout.render_scale();
@@ -1238,6 +1252,7 @@ impl Run {
                 self.steer = layout.steer;
                 self.controls.reverse_hands = layout.reverse_hands;
                 self.controls.pause_long_press = layout.pause_long_press;
+                self.controls.pause_button_mod = layout.pause_button_mod;
                 self.backdrop.set_room(layout.menu_room);
                 if let Some(quad) = layout.gui
                     && quad.size.iter().all(|v| v.is_finite() && *v > 0.0)

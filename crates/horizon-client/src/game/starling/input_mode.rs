@@ -42,6 +42,23 @@ impl Game<'_> {
     /// on-screen keyboard goes (touch_frame); any input but a controller takes the menus back
     /// from the pad's pointer.
     pub(super) fn input_used(&mut self, input: InputMode) {
+        // Starling VR: on the headset there is no controller mode (nor touch mode): the
+        // controllers come through OpenXR, on screens as the mouse's pointer (the laser,
+        // Vivecraft's `/actions/gui`) and in the world as a pad that plays without being the
+        // input mode, so the menus never switch to pad focus navigation, glyphs or the
+        // controller UI (it flipped KeyboardMouse <-> Pad on each laser click).
+        #[cfg(all(target_os = "android", feature = "xr"))]
+        if horizon_xr::headset_active() {
+            if self.input_mode != InputMode::KeyboardMouse {
+                if self.input_mode == InputMode::Touch {
+                    self.touch_release_all();
+                }
+                log::info!("Starling VR: input mode {:?} -> KeyboardMouse (locked)", self.input_mode);
+                self.input_mode = InputMode::KeyboardMouse;
+            }
+            self.pad.in_use = false;
+            return;
+        }
         let mode = self
             .settings
             .touch
@@ -71,6 +88,12 @@ impl Game<'_> {
     /// events (its captured motion turns the view as a computer's raw motion does).
     #[cfg(target_os = "android")]
     pub(super) fn android_input_frame(&mut self, event_loop: &dyn EventLoopCtl) {
+        // Starling VR: the mouse's mode from the first frame on the headset (it starts as the
+        // touch screen's on Android).
+        #[cfg(feature = "xr")]
+        if horizon_xr::headset_active() {
+            self.input_used(InputMode::KeyboardMouse);
+        }
         if crate::android::pointer_capture_lost() && self.captured {
             self.capture(false);
         }

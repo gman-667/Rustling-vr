@@ -195,14 +195,39 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let text_width =
             |s: &str| atlas.font.width_text(&horizon_client::text::Text::literal(s)) as i32;
-        // MCVR.processBindings' `keyMenuButton` with a screen open (`mc.screen != null`, the
-        // title screens too): Escape pressed and let go (`InputSimulator.pressKey(256)`,
-        // `releaseKey(256)`), then the keyboard hides. The radial menu's close takes the click
-        // first (`consumeClick`). In a world with no screen the VR layer's Start pauses.
-        let menu_escape = menu_click && screen_open && !radial.handler.is_showing();
+        // MCVR.processBindings' `keyMenuButton`, each `consumeClick` taking the click: with the
+        // keyboard showing and no screen it only hides the keyboard; with the radial menu
+        // showing it only closes the menu; else, with a screen open (`mc.screen != null`, the
+        // title screens too) Escape is pressed and let go (`InputSimulator.pressKey(256)`,
+        // `releaseKey(256)`), with none `mc.pauseGame(false)` (here the same Escape, which
+        // pauses in a world), then the keyboard hides. The VR layer sends no pause of its own
+        // for this button (`ext::Layout::pause_button_mod`), so a press that closes the radial
+        // menu or the keyboard doesn't also pause.
+        // MCVR.processBindings: `keyInventory` (X, the global set: menus too) on an
+        // `AbstractContainerScreen` closes it (`player.closeContainer()`); in a world the VR
+        // layer's pad has it. Not while the keyboard shows (its A and X click keys here).
+        let inventory_click = screen_open
+            && buttons.primary[1]
+            && !last.primary[1]
+            && !radial.keyboard.is_showing();
+        let keyboard_closes = menu_click && radial.keyboard.is_showing() && !screen_open;
+        let radial_closes = menu_click && !keyboard_closes && radial.handler.is_showing();
+        let menu_escape = menu_click && !keyboard_closes && !radial_closes;
+        if keyboard_closes {
+            radial.keyboard.set_overlay_showing(
+                false,
+                false,
+                &mut settings.clone(),
+                &ctx,
+                None,
+                gui,
+                &mut GuiHandler::default(),
+                &mut RadialHandler::default(),
+            );
+        }
         // GuiHandler.onScreenChanged: a screen opening closes the menu; and the menu button
         // (`keyMenuButton` with `RadialHandler.isShowing()`).
-        if radial.handler.is_showing() && (!playing || menu_click)
+        if radial.handler.is_showing() && (!playing || radial_closes)
         {
             radial.handler.set_overlay_showing(false, None, &settings, &ctx, gui, &key_name, &text_width);
         }
@@ -325,7 +350,7 @@ impl Game<'_> {
                 context.unwrap_or("no text field")
             );
         }
-        // `keyMenuButton` on a screen: `KeyboardHandler.setOverlayShowing(false)` after Escape.
+        // `keyMenuButton`'s last case: `KeyboardHandler.setOverlayShowing(false)` after Escape.
         if menu_escape && radial.keyboard.is_showing() {
             radial.keyboard.set_overlay_showing(
                 false,
@@ -422,6 +447,16 @@ impl Game<'_> {
         if menu_escape {
             self.vivecraft_menu_escape();
         }
+        // The inventory and the containers (chests, furnaces, ...) are Starling's `Inventory`
+        // and `Creative` screens; key.inventory there closes them (the creative search tab
+        // keeps it, as vanilla's focused search box).
+        if inventory_click
+            && self.player.is_some()
+            && matches!(self.screen, Screen::Inventory | Screen::Creative)
+            && let Err(e) = self.click_mapping("key.inventory")
+        {
+            log::warn!("Vivecraft: X on a container: key.inventory: {e:?}");
+        }
         let Some(overlay) = overlay else { return };
         // TwoHandedScreen.render: a cursor coming onto a button pulses its controller.
         let hovered = match &overlay {
@@ -490,9 +525,10 @@ impl Game<'_> {
 
     /// `keyMenuButton` with a screen open: `InputSimulator.pressKey(GLFW_KEY_ESCAPE)` and
     /// `releaseKey`, as the keyboard's Escape reaches the open screen (a title screen's page
-    /// takes it as its own Escape: `Screen.onClose` / back).
+    /// takes it as its own Escape: `Screen.onClose` / back). With no screen, `mc.pauseGame`:
+    /// Escape in the world opens the pause menu.
     fn vivecraft_menu_escape(&mut self) {
-        log::info!("Vivecraft: menu button on a screen: Escape");
+        log::info!("Vivecraft: menu button: Escape");
         if let Some(title) = self.title.as_mut() {
             title.escape();
             return;
