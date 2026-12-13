@@ -17,6 +17,7 @@
 use super::*;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use mod_vivecraft::Quat;
@@ -95,8 +96,8 @@ impl BodyState {
 
 static BODY: Mutex<Option<BodyState>> = Mutex::new(None);
 
-/// What the hands' trackers read of this tick's climb and jump trackers: `isGrabbingLadder(c)`
-/// (the Climb Claws parts are never on: no Vivecraft server) and `jumpTracker.isjumping()`.
+/// What the hands' trackers read of this tick's climb and jump trackers: `isGrabbingLadder(c)`,
+/// `isClimbeyClimb()`, `keyClimbeyGrab.isDown(c)` and `jumpTracker.isjumping()`.
 static CLIMB_STATE: Mutex<(ClimbState, bool)> = Mutex::new((
     ClimbState {
         grabbing_ladder: [false; 2],
@@ -110,6 +111,21 @@ static CLIMB_STATE: Mutex<(ClimbState, bool)> = Mutex::new((
 /// tracker has the player jumping, as this tick's body trackers left them.
 pub(in crate::game) fn vivecraft_climb_state() -> (ClimbState, bool) {
     *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `keyClimbeyGrab`'s enabled state per Vivecraft controller (`ClimbTracker.idleTick`'s
+/// `setEnabled`): its contextual action set outranks the in-game one, so while it is enabled
+/// the hand's trigger and grip grab instead of attacking (xr.rs's `overlay_up`).
+static CLIMBEY_GRAB_ENABLED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// `keyClimbeyGrab.unpressKey(c)`: the grab counts as up until the hand lets go of it.
+static CLIMBEY_GRAB_UNPRESSED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// `keyClimbeyJump`'s enabled state (`JumpTracker.idleTick`).
+static CLIMBEY_JUMP_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether Vivecraft controller `c`'s Climb Claws grab (`keyClimbeyGrab`) is enabled, so its
+/// trigger and grip are the grab's and not the in-game set's.
+pub(in crate::game) fn vivecraft_climbey_grab_owns(c: usize) -> bool {
+    CLIMBEY_GRAB_ENABLED.get(c).is_some_and(|e| e.load(Ordering::Relaxed))
 }
 
 /// `player.setNoGravity(off)`. Guess: Starling's player has no `noGravity` flag, so the
@@ -126,6 +142,49 @@ fn set_player_no_gravity(p: &mut PlayerMotion, off: bool) {
     }
 }
 
+/// A stack as `ClimbTracker.isClaws` and `JumpTracker.isBoots` read it. 1.18 reads the
+/// `display.Name` (`hasCustomHoverName`, `getHoverName`) and the `Unbreakable` tag; 1.21's stack
+/// keeps them as the `minecraft:custom_name` and `minecraft:unbreakable` components (as
+/// Vivecraft's 1.21 `isClaws` reads `DataComponents.CUSTOM_NAME`/`UNBREAKABLE`). Guess: the
+/// translatable name's key is the custom name's `translate`, and the hover string its plain text.
+fn vivecraft_item_check(
+    stack: Option<&horizon_client::items::ItemStack>,
+    check: impl FnOnce(&mod_vivecraft::gameplay::trackers::climb_tracker::ItemInfo<'_>) -> bool,
+) -> bool {
+    use horizon_core::nbt::Tag;
+    let Some(stack) = stack else {
+        return false;
+    };
+    let data = stack.data();
+    let custom = data.and_then(|d| d.custom_name.as_ref());
+    let key = custom
+        .and_then(|name| name.get("translate"))
+        .and_then(|key| match key {
+            Tag::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        });
+    let name = stack.custom_name().unwrap_or_default();
+    let info = mod_vivecraft::gameplay::trackers::climb_tracker::ItemInfo {
+        empty: stack.count == 0 || &*stack.item == "minecraft:air",
+        has_custom_hover_name: custom.is_some(),
+        item_id: &stack.item,
+        unbreakable: data.is_some_and(|d| d.other("minecraft:unbreakable").is_some()),
+        hover_name_key: key.as_deref(),
+        hover_name: &name,
+    };
+    check(&info)
+}
+
+/// `ClimbTracker.isClaws`: unbreakable shears named Climb Claws (`vivecraft.item.climbclaws`).
+pub(in crate::game) fn vivecraft_is_claws(stack: Option<&horizon_client::items::ItemStack>) -> bool {
+    vivecraft_item_check(stack, ClimbTracker::is_claws)
+}
+
+/// `JumpTracker.isBoots`: unbreakable leather boots named Jump Boots (`vivecraft.item.jumpboots`).
+pub(in crate::game) fn vivecraft_is_boots(stack: Option<&horizon_client::items::ItemStack>) -> bool {
+    vivecraft_item_check(stack, JumpTracker::is_boots)
+}
+
 /// The game as the body trackers see it.
 struct BodyWorld<'a, 'g> {
     game: &'a mut Game<'g>,
@@ -134,6 +193,11 @@ struct BodyWorld<'a, 'g> {
     now: i64,
     /// The block the climb tracker's world coordinates count from.
     base: IVec3,
+    /// Vivecraft controller `c`'s trigger or grip held in the world (`keyClimbeyGrab`'s
+    /// Oculus bindings: `/actions/contextual`, trigger and grip click on each hand).
+    climbey_grab_raw: [bool; 2],
+    /// Both grips held (`keyClimbeyJump`: the contextual set's left grip + right grip chord).
+    climbey_jump_raw: bool,
 }
 
 fn to_r(v: Vec3) -> RVec3 {
@@ -291,14 +355,17 @@ impl JumpWorld for BodyWorld<'_, '_> {
     fn server_allows_climbey(&self) -> bool {
         super::fnr_vivecraft_network::vivecraft_server_allows_climbey()
     }
-    /// Guess: Jump Boots (a Vivecraft server's custom-named item) aren't recognised yet.
+    /// `LocalPlayer.isClimbeyJumpEquipped`: Jump Boots on the feet (`JumpTracker.isBoots`).
     fn climbey_jump_equipped(&self) -> bool {
-        false
+        vivecraft_is_boots(self.game.armor[3].as_ref())
     }
-    /// The Jump Boots binding (`keyClimbeyJump`) is not bound in Starling.
-    fn set_climbey_jump_enabled(&mut self, _enabled: bool) {}
+    /// `getInputAction(keyClimbeyJump).setEnabled(enabled)`.
+    fn set_climbey_jump_enabled(&mut self, enabled: bool) {
+        CLIMBEY_JUMP_ENABLED.store(enabled, Ordering::Relaxed);
+    }
+    /// `keyClimbeyJump.isDown()`: both grips, while enabled.
     fn climbey_jump_down(&self) -> bool {
-        false
+        CLIMBEY_JUMP_ENABLED.load(Ordering::Relaxed) && self.climbey_jump_raw
     }
     fn trigger_haptic_pulse(&mut self, controller: usize, micros: i32) {
         super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, micros);
@@ -472,12 +539,15 @@ impl ClimbWorld for BodyWorld<'_, '_> {
     fn server_allows_climbey(&self) -> bool {
         super::fnr_vivecraft_network::vivecraft_server_allows_climbey()
     }
-    /// Guess: Climb Claws (a Vivecraft server's custom-named shears) aren't recognised yet.
+    /// `LocalPlayer.isClimbeyClimbEquipped`: Climb Claws in the main hand or the offhand
+    /// (`ClimbTracker.isClaws`).
     fn climbey_climb_equipped(&self) -> bool {
-        false
+        vivecraft_is_claws(self.game.stack_in(self.game.selected))
+            || vivecraft_is_claws(self.game.offhand.as_ref())
     }
+    /// `LocalPlayer.isClimbeyJumpEquipped`: Jump Boots on the feet (`JumpTracker.isBoots`).
     fn climbey_jump_equipped(&self) -> bool {
-        false
+        vivecraft_is_boots(self.game.armor[3].as_ref())
     }
     fn on_ground(&self) -> bool {
         self.grounded()
@@ -490,14 +560,29 @@ impl ClimbWorld for BodyWorld<'_, '_> {
     fn flying(&self) -> bool {
         self.player().is_some_and(|p| p.flying)
     }
-    /// The Climb Claws grab binding (`keyClimbeyGrab`) is not bound in Starling.
-    fn set_climbey_grab_enabled(&mut self, _controller: usize, _enabled: bool) {}
-    fn climbey_grab_down(&self, _controller: usize) -> bool {
-        false
+    /// `getInputAction(keyClimbeyGrab).setEnabled(controller, enabled)`.
+    fn set_climbey_grab_enabled(&mut self, controller: usize, enabled: bool) {
+        if let Some(e) = CLIMBEY_GRAB_ENABLED.get(controller) {
+            e.store(enabled, Ordering::Relaxed);
+        }
     }
-    fn unpress_climbey_grab(&mut self, _controller: usize) {}
+    /// `keyClimbeyGrab.isDown(controller)`: the hand's trigger or grip, while the action is
+    /// enabled and not unpressed.
+    fn climbey_grab_down(&self, controller: usize) -> bool {
+        controller < 2
+            && vivecraft_climbey_grab_owns(controller)
+            && self.climbey_grab_raw[controller]
+            && !CLIMBEY_GRAB_UNPRESSED[controller].load(Ordering::Relaxed)
+    }
+    /// `keyClimbeyGrab.unpressKey(controller)`.
+    fn unpress_climbey_grab(&mut self, controller: usize) {
+        if let Some(u) = CLIMBEY_GRAB_UNPRESSED.get(controller) {
+            u.store(true, Ordering::Relaxed);
+        }
+    }
+    /// `keyClimbeyJump.isDown()`: both grips, while enabled.
     fn climbey_jump_down(&self) -> bool {
-        false
+        CLIMBEY_JUMP_ENABLED.load(Ordering::Relaxed) && self.climbey_jump_raw
     }
     fn trigger_haptic_pulse(&mut self, controller: usize, micros: i32) {
         super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, micros);
@@ -892,11 +977,26 @@ impl Game<'_> {
             hist,
             ..
         } = state;
+        // `keyClimbeyGrab`/`keyClimbeyJump` (oculus_defaults.json's `/actions/contextual`):
+        // mcvr's buttons are [right, left], Vivecraft controller `c` swapped with `reverseHands`.
+        let buttons = mod_vivecraft::provider::mcvr::buttons();
+        let climbey_grab_raw = [0, 1].map(|c| {
+            let b = if settings.reverse_hands { 1 - c } else { c };
+            buttons.ingame && (buttons.trigger[b] || buttons.grip[b])
+        });
+        let climbey_jump_raw = buttons.ingame && buttons.grip[0] && buttons.grip[1];
+        for c in 0..2 {
+            if !climbey_grab_raw[c] {
+                CLIMBEY_GRAB_UNPRESSED[c].store(false, Ordering::Relaxed);
+            }
+        }
         let mut w = BodyWorld {
             game: self,
             hist,
             now,
             base,
+            climbey_grab_raw,
+            climbey_jump_raw,
         };
 
         // `VRPlayer.tick`'s climb tracker (before the jump tracker, as `VRPlayer.trackers`),
@@ -939,6 +1039,8 @@ impl Game<'_> {
             crawl.reset(&mut w);
         }
         let screen_open = w.screen_is_open();
+        let climbey_climb = climb.is_climbey_climb(&w, &settings);
+        let climbey_grab_down = [w.climbey_grab_down(0), w.climbey_grab_down(1)];
 
         // The vehicle trackers (`RowTracker`, `HorseTracker`, `VehicleTracker`) and the
         // spyglass's lenses (`vehicles.rs`).
@@ -973,8 +1075,8 @@ impl Game<'_> {
         *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (
             ClimbState {
                 grabbing_ladder: grabbing,
-                climbey_climb: false,
-                climbey_grab_down: [false; 2],
+                climbey_climb,
+                climbey_grab_down,
             },
             state.jump.isjumping(),
         );

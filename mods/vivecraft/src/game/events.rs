@@ -36,6 +36,9 @@ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 /// `InteractTracker.hotbar`: the slot the main hand touches (0 to 8, 9 the off hand), else -1.
 static TOUCHED_HOTBAR: AtomicI32 = AtomicI32::new(-1);
 
+/// `Minecraft.frameIndex` for the trident's charge pulses.
+static TRIDENT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `Gui.showPlayerList` (`vivecraft.key.togglePlayerList`).
 static PLAYER_LIST: AtomicBool = AtomicBool::new(false);
 
@@ -188,7 +191,33 @@ impl Game<'_> {
                 seen.chat = count;
             }
         }
+        self.vivecraft_trident_charge_haptic();
         self.draw_vivecraft_touched_hotbar(batch, &settings);
+    }
+
+    /// `VivecraftItemRendering.applyFirstPersonItemTransforms`' Spear case: while a hand uses a
+    /// trident (`getUsedItemHand() == hand`, no Riptide or Riptide in water or rain) charged
+    /// past 10 ticks (`getUseDuration() - (getUseItemRemainingTicks() - partial + 1) > 10`),
+    /// every fourth frame (`frameIndex % 4 == 0`) pulses that hand's controller 200 µs
+    /// (`mainHand ? 0 : 1`). Guess: the frame's partial tick is taken as 0 (11 ticks used), and
+    /// one pulse a frame where Vivecraft's comes with each pass that draws the hand.
+    fn vivecraft_trident_charge_haptic(&mut self) {
+        let frame = TRIDENT_FRAME.fetch_add(1, Ordering::Relaxed);
+        let Some((slot, ticks)) = self.using else {
+            return;
+        };
+        let off = slot == shield::OFFHAND_SLOT;
+        let stack = if off { self.offhand.as_ref() } else { self.stack_in(slot) };
+        let Some(stack) = stack.filter(|s| &*s.item == "minecraft:trident") else {
+            return;
+        };
+        let riptide = stack.enchantment_level("minecraft:riptide");
+        if ticks < 11 || (riptide > 0 && !self.in_water_or_rain()) {
+            return;
+        }
+        if frame.is_multiple_of(4) {
+            vivecraft_haptic_pulse(usize::from(off), 200);
+        }
     }
 
     /// `chatNotifications`: a buzz on the off hand (0.2 s at 1000 Hz, not seated) and/or

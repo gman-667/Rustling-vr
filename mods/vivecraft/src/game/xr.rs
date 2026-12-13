@@ -255,7 +255,10 @@ impl Extension for Vivecraft {
         // grips; so does InteractTracker while the main hand is in something it can use
         // (`keyVRInteract`, priority 5 over the in-game set: no attack while it owns the
         // trigger). The right trigger and grip are the only ones the in-game pad maps there.
-        mcvr::radial_quad().is_some() || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
+        // So does the Climb Claws grab (`keyClimbeyGrab`, the contextual set) while enabled.
+        mcvr::radial_quad().is_some()
+            || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
+            || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0)
     }
 
     fn layout(&mut self, frame: &ext::Frame) -> Option<ext::Layout> {

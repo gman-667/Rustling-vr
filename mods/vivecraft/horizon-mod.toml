@@ -324,3 +324,15 @@ bindings = [
     { name = "hand", ty = "Hand", value = "hand" },
     { name = "value", ty = "(f32, f32)", value = "$value" },
 ]
+
+# The integrated server: a player's thrown trident once `TridentItem.releaseUsing` added it (it
+# doesn't go through `spawn_projectile`): from a VR player's hand (`AbstractArrow`'s constructor
+# and `Projectile.shootFromRotation` patches with `ServerVivePlayer`).
+[[native.mixin]]
+id = "vive_trident"
+target = "horizon_client::game::trident::Game<'_>::release_trident"
+kind = "AFTER_CALL"
+selector = "self.tridents.push"
+require = 1
+helper = "src/mixins/vive_trident.rs"
+bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]

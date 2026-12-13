@@ -285,6 +285,9 @@ pub enum ShotKind {
     CrossbowArrow,
     /// A `ThrowableProjectile` (snowball, egg, ender pearl, bottle).
     Throwable,
+    /// A `ThrownTrident` (`AbstractArrow`'s constructor; `shootFromRotation` leaves the bow's
+    /// draw to the other arrows: `!(this instanceof ThrownTrident)`).
+    Trident,
 }
 
 impl ServerVivePlayer {
@@ -304,7 +307,7 @@ impl ServerVivePlayer {
             .normalize_or_zero()
         };
         Some(match kind {
-            ShotKind::Arrow | ShotKind::CrossbowArrow => {
+            ShotKind::Arrow | ShotKind::CrossbowArrow | ShotKind::Trident => {
                 // The constructor: from the hand, one block along its aim (the bow: from the
                 // main hand along the off hand's pull).
                 let mut aim = dir;

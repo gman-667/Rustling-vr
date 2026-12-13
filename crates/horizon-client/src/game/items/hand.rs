@@ -1146,6 +1146,62 @@ impl HandWorld for GameHands<'_, '_> {
         self.game.heights.item_used(hand);
     }
     fn release_using(&mut self) {}
+    /// Starling VR: Vivecraft's standing `continueAttack` keeps the break (see
+    /// `Game::set_keep_break_on_release`), in single player as on a server.
+    fn keep_destroy_on_release(&mut self) -> bool {
+        Game::keep_break_on_release()
+    }
+}
+
+impl Game<'_> {
+    /// Starling VR, single player: runs one of `MultiPlayerGameMode`'s break calls on the local
+    /// player's `Clicks` (as `tick_local_hand` does), then mirrors the break into `mining`.
+    fn with_local_clicks<R>(
+        &mut self,
+        action: impl FnOnce(&mut horizon_client::first_person::Clicks<Option<ItemStack>>, &mut GameHands<'_, '_>) -> R,
+    ) -> R {
+        let mut clicks = std::mem::take(&mut self.clicks);
+        let mut world = GameHands {
+            game: self,
+            error: None,
+        };
+        let result = action(&mut clicks, &mut world);
+        let error = world.error.take();
+        self.clicks = clicks;
+        if let Some(e) = error {
+            log::warn!("Starling VR: local break: {e}");
+        }
+        let d = &self.clicks.destroying;
+        self.mining = d.active.then_some(Mining {
+            pos: d.pos,
+            progress: d.progress,
+            per_tick: 0.0,
+            ticks: d.ticks as u32,
+        });
+        result
+    }
+    /// Starling VR, single player: `MultiPlayerGameMode.startDestroyBlock` on the tick's block
+    /// target alone, as Vivecraft's `SwingTracker` calls it (the local twin of
+    /// `remote_start_destroy_block`): a break running on that block goes on.
+    pub(in crate::game) fn local_start_destroy_block(&mut self) -> bool {
+        if self.spectator() {
+            return false;
+        }
+        self.with_local_clicks(|clicks, world| match world.hit() {
+            Hit::Block { pos, face } => clicks.destroying.start(world, pos, face),
+            _ => false,
+        })
+    }
+    /// Starling VR, single player: `Minecraft.continueAttack(down)` on the local player (the
+    /// local twin of `remote_continue_attack`), for a VR mod's swing tracker.
+    pub(in crate::game) fn local_continue_attack(&mut self, down: bool) {
+        self.with_local_clicks(|clicks, world| clicks.continue_attack(world, down));
+    }
+    /// Starling VR, single player: `MultiPlayerGameMode.destroyDelay = delay` (the local twin of
+    /// `remote_set_destroy_delay`).
+    pub(in crate::game) fn local_set_destroy_delay(&mut self, delay: i32) {
+        self.clicks.destroying.delay = delay.max(0);
+    }
 }
 
 #[cfg(test)]

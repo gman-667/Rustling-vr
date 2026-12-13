@@ -801,6 +801,12 @@ pub trait HandWorld {
     fn item_used(&mut self, hand: Hand);
     /// `MultiPlayerGameMode.releaseUsingItem`.
     fn release_using(&mut self);
+    /// Starling VR (Vivecraft's `Minecraft.continueAttack` patch): standing in a headset, the
+    /// attack key up or the crosshair off the block leaves the running break alone
+    /// (`stopDestroyBlock` only `if (vrSettings.seated)`). False: vanilla's stop.
+    fn keep_destroy_on_release(&mut self) -> bool {
+        false
+    }
 }
 
 /// `MultiPlayerGameMode`'s block breaking; `H` is the `HandWorld`'s `Held`.
@@ -982,6 +988,7 @@ impl<H> Clicks<H> {
                     w.swing(Hand::Main, animation);
                 }
             }
+            _ if w.keep_destroy_on_release() => {}
             _ => self.destroying.stop(w),
         }
     }

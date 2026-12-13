@@ -13,6 +13,11 @@ impl Game<'_> {
     pub(in crate::game) fn set_keep_break_on_release(keep: bool) {
         KEEP_BREAK_ON_RELEASE.store(keep, std::sync::atomic::Ordering::Relaxed);
     }
+    /// See [`KEEP_BREAK_ON_RELEASE`]; also read by single player's `continueAttack`
+    /// (`first_person::Clicks`, through the local hands' `keep_destroy_on_release`).
+    pub(in crate::game) fn keep_break_on_release() -> bool {
+        KEEP_BREAK_ON_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// `MultiPlayerGameMode.isDestroying()` (the running break), for a VR mod's swing tracker.
     pub(in crate::game) fn remote_is_destroying(&self) -> bool {
         self.remote

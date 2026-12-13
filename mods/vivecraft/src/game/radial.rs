@@ -195,6 +195,11 @@ impl Game<'_> {
         let atlas = &self.gui.atlas;
         let text_width =
             |s: &str| atlas.font.width_text(&horizon_client::text::Text::literal(s)) as i32;
+        // MCVR.processBindings' `keyMenuButton` with a screen open (`mc.screen != null`, the
+        // title screens too): Escape pressed and let go (`InputSimulator.pressKey(256)`,
+        // `releaseKey(256)`), then the keyboard hides. The radial menu's close takes the click
+        // first (`consumeClick`). In a world with no screen the VR layer's Start pauses.
+        let menu_escape = menu_click && screen_open && !radial.handler.is_showing();
         // GuiHandler.onScreenChanged: a screen opening closes the menu; and the menu button
         // (`keyMenuButton` with `RadialHandler.isShowing()`).
         if radial.handler.is_showing() && (!playing || menu_click)
@@ -320,6 +325,19 @@ impl Game<'_> {
                 context.unwrap_or("no text field")
             );
         }
+        // `keyMenuButton` on a screen: `KeyboardHandler.setOverlayShowing(false)` after Escape.
+        if menu_escape && radial.keyboard.is_showing() {
+            radial.keyboard.set_overlay_showing(
+                false,
+                false,
+                &mut kb_settings,
+                &ctx,
+                screen,
+                gui,
+                &mut gui_handler,
+                &mut radial.handler,
+            );
+        }
         let mut key_events = Vec::new();
         let mut key_hovered = None;
         if radial.keyboard.is_showing() {
@@ -401,6 +419,9 @@ impl Game<'_> {
             }
         }
         self.vivecraft_keyboard_events(key_events);
+        if menu_escape {
+            self.vivecraft_menu_escape();
+        }
         let Some(overlay) = overlay else { return };
         // TwoHandedScreen.render: a cursor coming onto a button pulses its controller.
         let hovered = match &overlay {
@@ -465,6 +486,23 @@ impl Game<'_> {
                 u32::MAX,
             );
         }
+    }
+
+    /// `keyMenuButton` with a screen open: `InputSimulator.pressKey(GLFW_KEY_ESCAPE)` and
+    /// `releaseKey`, as the keyboard's Escape reaches the open screen (a title screen's page
+    /// takes it as its own Escape: `Screen.onClose` / back).
+    fn vivecraft_menu_escape(&mut self) {
+        log::info!("Vivecraft: menu button on a screen: Escape");
+        if let Some(title) = self.title.as_mut() {
+            title.escape();
+            return;
+        }
+        let key = KeyCode::Escape;
+        if let Err(e) = self.control_key_down(key, key) {
+            log::warn!("Vivecraft: menu button: Escape: {e:?}");
+        }
+        self.keys.remove(&key);
+        self.physical_keys.remove(&key);
     }
 
     /// `InputSimulator`'s calls from the keyboard: characters go into the focused text field

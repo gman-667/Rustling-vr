@@ -375,9 +375,13 @@ impl Game<'_> {
         hands.interact.hotbar = -1;
         let hud_up = g.game.screen == Screen::Playing && !g.game.screen_over_playing();
         let notched = hands.bow.is_notched();
-        // `MCOpenVR.poll`: only with `vrTouchHotbar`, not seated.
+        // `MCOpenVR.poll`: only with `vrTouchHotbar`, not seated; `processHotbar` returns while a
+        // hand holds a ladder with Climb Claws in the main hand.
+        let claw_climbing = (climb.grabbing_ladder[0] || climb.grabbing_ladder[1])
+            && super::fnr_vivecraft_body::vivecraft_is_claws(g.game.stack_in(g.game.selected));
         if settings.vr_touch_hotbar
             && !settings.seated
+            && !claw_climbing
             && hud_up
             && settings.vr_hud_lock_mode != HUDLock::Head
             && g.has_player()
@@ -800,8 +804,14 @@ impl SwingGame for VrGame<'_, '_> {
     fn attack(&mut self, entity: &u32) {
         // MultiPlayerGameMode.attack: the packet, Player.attack and the strength reset.
         if let Some((index, distance)) = self.game.vr_hands_mob(*entity) {
-            let id = self.game.mobs[index].id as i32;
-            self.game.remote_attack_entity(id, distance);
+            if self.game.remote.is_some() {
+                let id = self.game.mobs[index].id as i32;
+                self.game.remote_attack_entity(id, distance);
+            } else if !self.game.spectator() {
+                // Single player (no connection): `Player.attack` on the local player, which
+                // also resets the attack strength (`resetAttackStrengthTicker`).
+                self.game.attack_mob(index);
+            }
         }
     }
     fn use_item_on(&mut self, hand: InteractionHand, hit: &BlockHitResult) {
@@ -812,14 +822,23 @@ impl SwingGame for VrGame<'_, '_> {
         let hit = face_hit(pos, face);
         // `MultiPlayerGameMode.startDestroyBlock` itself (not `Minecraft.startAttack`): a break
         // already running on that block goes on, else it starts; no swing packet.
+        // Single player (no server connection) breaks on the local player's `Clicks`.
         self.game.vr_hands_targeted(Some(hit), None, |g| {
-            g.remote_start_destroy_block();
+            if g.remote.is_some() {
+                g.remote_start_destroy_block();
+            } else {
+                g.local_start_destroy_block();
+            }
         });
     }
     fn continue_destroy_block(&mut self, pos: IVec3, face: VrDirection) -> bool {
         let hit = face_hit(pos, face);
         self.game.vr_hands_targeted(Some(hit), None, |g| {
-            g.remote_continue_attack(true);
+            if g.remote.is_some() {
+                g.remote_continue_attack(true);
+            } else {
+                g.local_continue_attack(true);
+            }
         });
         // Guess: true while a break is running.
         self.game.mining.is_some()
@@ -829,7 +848,11 @@ impl SwingGame for VrGame<'_, '_> {
         self.game.remote_is_destroying()
     }
     fn set_block_hit_delay(&mut self, delay: i32) {
-        self.game.remote_set_destroy_delay(delay);
+        if self.game.remote.is_some() {
+            self.game.remote_set_destroy_delay(delay);
+        } else {
+            self.game.local_set_destroy_delay(delay);
+        }
     }
     fn set_block_noise(&mut self, _value: f32) {
         // No-op: the game keeps no dig sound timer to reset.
@@ -1126,11 +1149,13 @@ impl BackpackGame for VrGame<'_, '_> {
         let (climb, _) = super::fnr_vivecraft_body::vivecraft_climb_state();
         climb.grabbing_ladder[0] || climb.grabbing_ladder[1]
     }
+    /// `climbTracker.isClaws(player.getMainHandItem())`.
     fn main_hand_is_claws(&self) -> bool {
-        false
+        super::fnr_vivecraft_body::vivecraft_is_claws(self.game.stack_in(self.game.selected))
     }
+    /// `climbTracker.isClaws(player.getOffhandItem())`.
     fn offhand_is_claws(&self) -> bool {
-        false
+        super::fnr_vivecraft_body::vivecraft_is_claws(self.game.offhand.as_ref())
     }
     fn selected_slot(&self) -> i32 {
         self.game.selected as i32

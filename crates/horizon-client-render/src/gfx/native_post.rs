@@ -310,6 +310,10 @@ pub struct NativePost {
     groups: Option<(WorldViews, bool, Vec<wgpu::BindGroup>)>,
     /// Whether `history` contains the last frame's input to the last pass.
     history_valid: bool,
+    /// Starling VR: the headset eye `history` is this (0 the left, or the window; 1 the right),
+    /// and the other eye's history and whether it is valid (`select_eye`).
+    history_eye: usize,
+    parked_history: [Option<(Option<wgpu::Texture>, bool)>; 2],
     /// What each pass writes and reads (`[[post]] output`).
     plan: Vec<PassPlan>,
     /// The pack's targets' scales (`Manifest::post_targets`), and their views for the world's
@@ -363,6 +367,10 @@ pub struct NativeFrame {
     tlas: Option<wgpu::Tlas>,
     /// Last frame's view-projection, camera and time (`write`).
     last: Option<([[f32; 4]; 4], glam::DVec3, std::time::Instant)>,
+    /// Starling VR: the headset eye the next `write` is for (`set_headset`), and the right
+    /// eye's own `last` (the left eye's is `last`).
+    headset: Option<super::pack_uniforms::PackEye>,
+    last_eye: Option<([[f32; 4]; 4], glam::DVec3, std::time::Instant)>,
     /// The eased eye light (block, sky) and being in water and lava (`write`); NaN until the
     /// first frame sets them.
     eye: [f32; 4],
@@ -612,6 +620,8 @@ impl NativeFrame {
             mirror: None,
             tlas: tlas.cloned(),
             last: None,
+            headset: None,
+            last_eye: None,
             eye: [f32::NAN; 4],
             history_reset: true,
             start: std::time::Instant::now(),
@@ -825,6 +835,12 @@ impl NativeFrame {
 
     /// Writes this frame's inputs, for a world of `size` drawn for `display`
     /// (`EffectiveOutput::display`), which a 0.2 pack reads.
+    /// Starling VR: the headset eye the next `write`s draw (`None`: the flat camera): the pack's
+    /// view and projection are that eye's, and each eye keeps its own previous frame.
+    pub(super) fn set_headset(&mut self, eye: Option<super::pack_uniforms::PackEye>) {
+        self.headset = eye;
+    }
+
     pub(crate) fn write(
         &mut self,
         queue: &wgpu::Queue,
@@ -882,6 +898,18 @@ impl NativeFrame {
         if !self.reflects {
             inputs.has_reflection = 0;
         }
+        // Starling VR: the eye's own view (its rotation and offset from the camera) and lens
+        // (reversed-Z, as `world_projection`); the game gives no view bob or spin on a headset.
+        let second_eye = self.headset.is_some_and(|e| e.index == 1);
+        if let Some(eye) = &self.headset {
+            let m = |m: Mat4| m.to_cols_array_2d();
+            inputs.view = m(eye.view);
+            inputs.view_inverse = m(eye.view.inverse());
+            inputs.projection = m(eye.projection);
+            inputs.projection_inverse = m(eye.projection.inverse());
+        } else {
+            self.last_eye = None;
+        }
         let view_proj = (Mat4::from_cols_array_2d(&inputs.projection)
             * Mat4::from_cols_array_2d(&inputs.view))
         .to_cols_array_2d();
@@ -889,7 +917,9 @@ impl NativeFrame {
         // `write` skips title frames, so a gap means a pause or another world: the frame
         // before says nothing about this one, and the eased values start over.
         // A scripted clock's frames follow each other however long one takes to draw.
-        match self.last {
+        // Each eye reprojects from its own last frame, not the other eye's.
+        let last = if second_eye { self.last_eye } else { self.last };
+        match last {
             Some((previous, camera, time))
                 if timing.is_some() || (now - time).as_secs_f32() < MAX_FRAME_GAP =>
             {
@@ -902,7 +932,11 @@ impl NativeFrame {
                 self.history_reset = true;
             }
         }
-        self.last = Some((view_proj, frame.camera, now));
+        if second_eye {
+            self.last_eye = Some((view_proj, frame.camera, now));
+        } else {
+            self.last = Some((view_proj, frame.camera, now));
+        }
         // The eye's light and medium eased by half-lives in seconds, from where they are at
         // first.
         let targets = [
@@ -911,7 +945,13 @@ impl NativeFrame {
             (f32::from(u8::from(inputs.eye_in == 1)), 0.25),
             (f32::from(u8::from(inputs.eye_in == 2)), 0.25),
         ];
-        let dt = step.unwrap_or(inputs.delta_time);
+        // Starling VR: the right eye is the same moment as the left: eased values move once a
+        // stereo frame (as the Iris path's uniforms).
+        let dt = if second_eye {
+            0.0
+        } else {
+            step.unwrap_or(inputs.delta_time)
+        };
         inputs.delta_time = match (timing, step) {
             (Some(t), _) => t.delta,
             (None, Some(_)) => 0.05,
@@ -924,7 +964,10 @@ impl NativeFrame {
         inputs.eye_light_smooth = [block, sky];
         inputs.in_water = water;
         inputs.in_lava = lava;
-        self.frames = self.frames.wrapping_add(1);
+        // Starling VR: the frame count moves once a stereo frame, after the right eye.
+        if self.headset.is_none_or(|e| e.index == 1) {
+            self.frames = self.frames.wrapping_add(1);
+        }
         inputs
     }
 
@@ -932,6 +975,7 @@ impl NativeFrame {
     /// black, eased values start at their targets, wetness dry, the frame count at 0.
     pub(super) fn reset_history(&mut self) {
         self.last = None;
+        self.last_eye = None;
         self.frames = 0;
         self.wetness = (0.0, None);
         self.start = std::time::Instant::now();
@@ -1193,6 +1237,8 @@ impl NativePost {
             history_blank: history_target(device, "Native shader pack history blank", [1, 1]),
             groups: None,
             history_valid: false,
+            history_eye: 0,
+            parked_history: [None, None],
             scales: targets.iter().map(|t| t.1).collect(),
             named: None,
             plan,
@@ -1221,6 +1267,35 @@ impl NativePost {
     /// as for a pack just made. Its pipelines stay.
     pub(super) fn reset_history(&mut self) {
         self.named = None;
+        self.groups = None;
+        self.parked_history = [None, None];
+    }
+
+    /// Starling VR: the headset eye the next `run` draws (0 the left, or the window; 1 the
+    /// right): each eye's `history` is its own last frame, not the other eye's. A history of
+    /// another size than the targets' (or none yet) is made blank.
+    pub(super) fn select_eye(&mut self, device: &wgpu::Device, eye: usize) {
+        let eye = eye.min(1);
+        if eye == self.history_eye {
+            return;
+        }
+        self.parked_history[self.history_eye] = Some((self.history.take(), self.history_valid));
+        self.history_eye = eye;
+        let (history, valid) = self.parked_history[eye].take().unwrap_or((None, false));
+        let size = self.targets.as_ref().map(|t| t.0);
+        let fits = |h: &wgpu::Texture| size.is_some_and(|s| h.width() == s[0] && h.height() == s[1]);
+        match history.filter(fits) {
+            Some(history) => {
+                self.history = Some(history);
+                self.history_valid = valid;
+            }
+            None => {
+                self.history =
+                    size.map(|s| history_target(device, "Native shader pack history", s));
+                self.history_valid = false;
+            }
+        }
+        // The groups bind the history they were made with.
         self.groups = None;
     }
 

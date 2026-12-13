@@ -508,6 +508,17 @@ struct Mips {
     levels: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
+/// Starling VR: a headset eye's own sides of the buffers that are not cleared (what a pack
+/// keeps from frame to frame: its temporal anti-aliasing, its exposure), while the other eye's
+/// are in `Targets::color` (`PackPost::select_eye`).
+struct ParkedBuffers {
+    /// The `PackPost::targets_generation` they were made for.
+    generation: u64,
+    color: Vec<(usize, [wgpu::TextureView; 2])>,
+    /// Their bits of `PackPost::main` at the end of that eye's last frame.
+    main: u16,
+}
+
 /// The picture a pack's `final` draws at the world's size while the window is another: it is
 /// copied onto the window once, after the pack's passes, as the game's own post pass does
 /// without a pack.
@@ -665,6 +676,14 @@ pub struct PackPost {
     /// poses its hands go onto (`set_xr_hands`, 0 left, 1 right: `xr_hand::onto_controllers`).
     xr_eye: Option<pack_uniforms::PackEye>,
     xr_hands: [Option<glam::Mat4>; 2],
+    /// Starling VR: the eye whose buffers `targets` holds (0 the left, or the window; 1 the
+    /// right), the other eye's buffers that keep what was written last (`select_eye`), the
+    /// targets' build those belong to, and whether making them ran out of memory (then the eyes
+    /// share them, as before).
+    history_eye: usize,
+    parked_buffers: [Option<ParkedBuffers>; 2],
+    targets_generation: u64,
+    eye_buffers_off: bool,
     /// The pre-translucent copy: `depthtex1`, or `depthtex2` without a shader hand.
     depth1: bool,
     /// A program after the hand reads `depthtex2`: it is copied before the hand.
@@ -3453,6 +3472,10 @@ impl PackPost {
             hand_water,
             xr_eye: None,
             xr_hands: [None; 2],
+            history_eye: 0,
+            parked_buffers: [None, None],
+            targets_generation: 0,
+            eye_buffers_off: false,
             depth1,
             depth2,
             water_mask,
@@ -3628,6 +3651,8 @@ impl PackPost {
         self.custom.forget_world();
         self.center_depth = None;
         self.targets = None;
+        self.parked_buffers = [None, None];
+        self.targets_generation = self.targets_generation.wrapping_add(1);
         self.main = 0;
         self.mips_valid = 0;
         self.rgb_unset = true;
@@ -5015,6 +5040,139 @@ impl PackPost {
         }
     }
 
+    /// Starling VR: `targets` holds headset eye `eye`'s sides (0 the left, or the window; 1
+    /// the right) of the buffers that are not cleared, which carry the pack's frames over
+    /// (Iris 1.11.7's `clear=false`): each eye then reads back what it wrote itself last frame,
+    /// not the other eye's picture. Cleared buffers, buffers with mipmaps and colortex0 (the
+    /// world, each frame) stay shared (Guess: the eyes draw in turn, so a cleared buffer holds
+    /// nothing from the other eye). The other eye's are made, blank, on its first frame: only
+    /// these buffers take twice their memory. The bind groups read the buffers swapped in, so
+    /// they are made again for each eye (CPU cost, a stereo frame only).
+    fn select_eye(&mut self, device: &wgpu::Device, eye: usize) {
+        if eye == self.history_eye || self.eye_buffers_off {
+            return;
+        }
+        let Some(targets) = self.targets.as_ref() else {
+            self.history_eye = eye;
+            return;
+        };
+        let kept: Vec<usize> = (1..BUFFERS)
+            .filter(|&b| {
+                self.clears[b].is_none() && self.mipped & 1 << b == 0 && targets.color[b].is_some()
+            })
+            .collect();
+        if kept.is_empty() {
+            self.history_eye = eye;
+            return;
+        }
+        let mask = kept.iter().fold(0u16, |m, &b| m | 1 << b);
+        let generation = self.targets_generation;
+        let restored = self.parked_buffers[eye]
+            .take()
+            .filter(|p| p.generation == generation && p.color.iter().map(|c| c.0).eq(kept.iter().copied()));
+        let fresh = restored.is_none();
+        let (incoming, main) = match restored {
+            Some(p) => (p.color, p.main),
+            None => {
+                // A copy of each buffer's textures, blank, as a new buffer starts.
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let level0 = wgpu::TextureViewDescriptor {
+                    base_mip_level: 0,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                };
+                let made: Vec<(usize, [wgpu::TextureView; 2])> = kept
+                    .iter()
+                    .filter_map(|&b| {
+                        let sides = targets.color[b].as_ref()?;
+                        let label = format!("colortex{b} (other eye)");
+                        let like = |v: &wgpu::TextureView| {
+                            let t = v.texture();
+                            device.create_texture(&wgpu::TextureDescriptor {
+                                label: Some(&label),
+                                size: t.size(),
+                                mip_level_count: t.mip_level_count(),
+                                sample_count: t.sample_count(),
+                                dimension: t.dimension(),
+                                format: t.format(),
+                                usage: t.usage(),
+                                view_formats: &[],
+                            })
+                        };
+                        let a = like(&sides[0]);
+                        let other = if self.doubled & 1 << b != 0 {
+                            like(&sides[1])
+                        } else {
+                            a.clone()
+                        };
+                        Some((b, [a, other].map(|t| t.create_view(&level0))))
+                    })
+                    .collect();
+                let error =
+                    pollster::block_on(memory.pop()).or(pollster::block_on(validation.pop()));
+                if let Some(error) = error {
+                    log::warn!(
+                        "Starling VR: no video memory for each eye's own shader pack buffers ({error}); the eyes share them"
+                    );
+                    self.eye_buffers_off = true;
+                    self.parked_buffers = [None, None];
+                    return;
+                }
+                (made, 0)
+            }
+        };
+        let Some(targets) = self.targets.as_mut() else { return };
+        let outgoing: Vec<(usize, [wgpu::TextureView; 2])> = incoming
+            .into_iter()
+            .filter_map(|(b, sides)| Some((b, targets.color[b].replace(sides)?)))
+            .collect();
+        self.parked_buffers[self.history_eye] = Some(ParkedBuffers {
+            generation,
+            color: outgoing,
+            main: self.main & mask,
+        });
+        self.main = (self.main & !mask) | (main & mask);
+        self.history_eye = eye;
+        // New three-channel textures get their alpha of 1 before the frame.
+        if fresh && self.rgb & mask != 0 {
+            self.rgb_unset = true;
+        }
+        self.forget_groups();
+        self.forget_portal_groups();
+    }
+
+    /// The End portal's bind groups (`Pass::portal_groups`), which read the buffers too.
+    fn forget_portal_groups(&mut self) {
+        let sky = self
+            .sky
+            .iter_mut()
+            .flat_map(|s| s.basic.iter_mut().chain(&mut s.textured));
+        let entities = self
+            .entities
+            .iter_mut()
+            .flat_map(|e| e.passes.iter_mut().chain(&mut e.shadow).flatten());
+        for pass in self
+            .passes
+            .iter_mut()
+            .chain(&mut self.terrain)
+            .chain(&mut self.terrain_cutout)
+            .chain(&mut self.water)
+            .chain(sky)
+            .chain(entities)
+            .chain(&mut self.clouds)
+            .chain(&mut self.lines)
+            .chain(self.weather.iter_mut().flatten())
+            .chain(self.hand.iter_mut().map(|h| &mut h.0))
+            .chain(&mut self.hand_water)
+            .chain(&mut self.shadow_terrain)
+            .chain(&mut self.shadow_water)
+            .chain(&mut self.shadow_comp)
+        {
+            pass.portal_groups.clear();
+        }
+    }
+
     fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         if pack_images::resize_images(device, &mut self.images, size) {
             self.forget_groups();
@@ -5025,6 +5183,9 @@ impl PackPost {
         }
         self.setup_pending = true;
         self.rgb_unset = true;
+        // Starling VR: the other eye's buffers were made for the old targets.
+        self.targets_generation = self.targets_generation.wrapping_add(1);
+        self.parked_buffers = [None, None];
         // Free the old targets before making the new ones: a pack with large buffers can't
         // hold both sets at once on a card it otherwise fits (a window resize ran out of video
         // memory). The bind groups hold the old views too, and the GPU may still be using
@@ -5450,6 +5611,8 @@ impl PackPost {
         terrain: &mut TerrainDraw<'_>,
     ) {
         self.resize(device, size);
+        // Starling VR: each eye reads back what it wrote itself last frame, not the other's.
+        self.select_eye(device, inputs.headset.map_or(0, |e| e.index.min(1)));
         // Last frame's water patches (or a new texture's zeros) out: depth 1 is no patch.
         if self.water_mask_dirty
             && let Some((_, view)) = self.targets.as_ref().and_then(|t| t.water_mask.as_ref())

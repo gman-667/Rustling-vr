@@ -417,7 +417,10 @@ impl Game<'_> {
         let aim = hands.map(|h| poses.controllers[h].map_or(Quat::IDENTITY, |p| p.rotation));
         // keyTeleport: the left trigger in the in-game action set (Oculus Touch's default).
         // Guess: with the hands reversed it moves to the off hand, the right.
-        let key_teleport = buttons.ingame && buttons.trigger[hands[1]];
+        // The Climb Claws grab (`keyClimbeyGrab`, the contextual set) outranks it while enabled.
+        let key_teleport = buttons.ingame
+            && buttons.trigger[hands[1]]
+            && !super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(1);
         let screen_open = self.screen != Screen::Playing;
 
         let Teleport {

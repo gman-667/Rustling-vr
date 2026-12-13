@@ -1,25 +1,28 @@
 # Vivecraft port status (audit vs Vivecraft_118)
 
-Audited 2026-12-10 on branch `vivecraft-hnmod` at `d578a4cf0e`, against `github.com/jrbudda/Vivecraft_118`
-(shallow clone in `C:\Users\Just_\Projects\vivecraft-ref`: `src/VR/org/vivecraft/**` plus the vanilla patches in
-`patches/VR/net/minecraft/**`). Read-only audit: nothing was built or run, so "Done" means the Rust code exists and
-is called from the game (`src/game/*.rs` through the mixins in `horizon-mod.toml`). It does not mean the feature
-was tested in the headset.
+First audited 2026-12-10 at `d578a4cf0e`. Updated 2026-12-12 on branch `vivecraft-hnmod` at `5284d317c2` plus the
+uncommitted Climb Claws / menu button / single-player batch (see the end of `Chatgptedits.md`). The source is
+`github.com/jrbudda/Vivecraft_118` (clone in `C:\Users\Just_\Projects\vivecraft-ref`: `src/VR/org/vivecraft/**` and the
+vanilla patches in `patches/VR/net/minecraft/**`). "Done" means the Rust exists and the game calls it (`src/game/*.rs`
+through the mixins in `horizon-mod.toml`) and `vr_check.py` type-checks it. It does not mean it was tested in the headset;
+most of the 2026-12-10..12 work has not been.
 
 States:
 - **Done**: ported and wired into the game.
-- **Ported-not-wired**: the Rust exists, but nothing calls it, it is fed constant or fake input, or the game side is a no-op.
-- **Partial**: wired, but a meaningful part is missing or replaced by a Starling stand-in that behaves differently.
+- **Ported-not-wired**: the Rust exists, but nothing calls it, or it gets constant or fake input.
+- **Partial**: wired, but a meaningful part is missing or a Starling stand-in behaves differently.
 - **Missing**: no Rust equivalent.
-- **N/A**: has no meaning on a standalone Quest (desktop mirror, OpenVR/Oculus SDK backends, Forge/OptiFine plumbing).
+- **N/A**: no meaning on a standalone Quest (desktop mirror, OpenVR/Oculus SDK backends, Forge/OptiFine plumbing).
 
 Paths are relative to `mods/vivecraft/` unless they start with `crates/`.
 
-How the pieces fit: `crates/horizon-xr` is the VR runtime and owns the controller-to-pad mapping, snap turn,
-roomscale anchor, free-move steering and the menu laser. The mod reaches it through `horizon_xr::ext::Extension`
-(`src/game/xr.rs`). `crates/horizon-client-render` draws the eyes, the GUI and radial quads (`gfx/xr_gui.rs`) and the
-hands on the controllers (`gfx/xr_hand.rs`). `crates/horizon-client/src/game.rs` (`xr_aim`) makes the right
-controller's ray the crosshair ray.
+How the pieces fit: `crates/horizon-xr` is the VR runtime (OpenXR session, poses, the controller-to-pad mapping, snap and
+smooth turn, the room anchor, the menu laser, the title-screen window and menu room). The mod reaches it through
+`horizon_xr::ext::Extension` (`src/game/xr.rs`), which gets the buttons on menus and in the world. `crates/horizon-client-render`
+draws the eyes at the headset's eye size, the GUI and radial quads (`gfx/xr_gui.rs`), the hands on the controllers
+(`gfx/xr_hand.rs`), the crosshair/shadow/blackout/post effects (`gfx/xr_marks.rs`) and the spyglass lenses (`gfx/xr_scope.rs`).
+Single player has no server connection in Starling: its integrated server runs inside the window's `Game`. `src/game/network.rs`
+loops the host's `vivecraft:data` packets to that server's handler, so single player is a Vivecraft server as in Vivecraft.
 
 ---
 
@@ -27,252 +30,142 @@ controller's ray the crosshair ray.
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| Tracker base / tick order | `Tracker`, `VRPlayer.tick/trackers` | Done | `src/gameplay/trackers/mod.rs`, `src/game/trackers.rs`, mixin `tick` | Trackers run once per client tick before the move, not at the end of `aiStep`. The comments document this, and the effect is the same one-tick lag. |
-| Climbing (ladders/vines by hand) | `ClimbTracker` | Partial | `src/gameplay/trackers/climb_tracker.rs`, `src/game/body.rs` | Climb Claws and `climbeyGrab` need a Vivecraft server (`serverAllowsClimbey` is always false). No-gravity is emulated with an attribute modifier. |
-| Roomscale jump | `JumpTracker` | Partial | `jump_tracker.rs`, `body.rs` | Jump Boots (server). `snapRoomOriginToPlayerEntity`/`setRoomOrigin` are no-ops because the room origin belongs to horizon-xr. |
-| Run in place | `RunTracker` | Done | `run_tracker.rs`, `body.rs::vivecraft_run_in_place` | Only reachable if `vrFreeMoveMode = RUN_IN_PLACE`. horizon-xr still steers the stick as if the mode were CONTROLLER (see §5). |
-| Roomscale sneak | `SneakTracker` | Done | `sneak_tracker.rs`, `body.rs` | `horizon-xr/src/body.rs` keeps its own jump/sneak detector. Check that only one of the two is live. |
+| Tracker base / tick order | `Tracker`, `VRPlayer.tick/trackers` | Done | `src/gameplay/trackers/mod.rs`, `src/game/trackers.rs`, mixin `tick` | Trackers run once a client tick just before the move instead of at the end of `aiStep` (same one-tick lag). |
+| Climbing (ladders/vines by hand, Climb Claws) | `ClimbTracker` | Done | `climb_tracker.rs`, `src/game/body.rs` | Claws recognised from the item's `custom_name`/`unbreakable` (Guess: 1.21's components for 1.18's `display.Name`/`Unbreakable`). `keyClimbeyGrab` = trigger or grip per hand. No-gravity is an attribute modifier. Claws need `serverAllowsClimbey` (single player: yes; other servers: their CLIMBING). |
+| Roomscale jump, Jump Boots | `JumpTracker` | Partial | `jump_tracker.rs`, `body.rs` | Boots recognised (`armor[3]`), `keyClimbeyJump` = both grips. `snapRoomOriginToPlayerEntity`/`setRoomOrigin` are no-ops (the room origin is horizon-xr's). The grips still also step the hotbar while the jump binding is enabled (no action-set priority there). |
+| Run in place | `RunTracker` | Done | `run_tracker.rs`, `body.rs` | n/a |
+| Roomscale sneak | `SneakTracker` | Done | `sneak_tracker.rs`, `body.rs` | horizon-xr's own detector is off while the mod is set. |
 | Roomscale swim | `SwimTracker` | Done | `swim_tracker.rs`, `body.rs` | n/a |
-| Roomscale crawl | `CrawlTracker` | Partial | `crawl_tracker.rs`, `body.rs` | `serverAllowsCrawling` is guessed (singleplayer only). No `CRAWL` packet. |
-| Swing attack / mining by hand | `SwingTracker` | Done | `swing_tracker.rs`, `src/game/hands.rs` | `blockDust` and the dig-sound reset are no-ops, as in 1.18. |
-| Interact by touch (doors, buttons, levers, mobs) | `InteractTracker` | Done | `interact_tracker.rs`, `hands.rs` | The "usable block" list is guessed by name, and the "usable item" list by id. The bucket aim override is not wired. |
-| Hotbar touch on wrist/hand | `MCVR.processHotbar` | Done | `hands.rs::hotbar_touch` | `vrTouchHotbar` is ignored (always on). No highlight of the touched slot on the HUD (`Gui` patch). |
-| Roomscale bow | `BowTracker` | Done | `bow_tracker.rs`, `hands.rs`, mixin `look` | The server-side draw (`DRAW` packet) and the client pull pose are no-ops. The server times the draw itself. |
+| Roomscale crawl | `CrawlTracker` | Done | `crawl_tracker.rs`, `body.rs`, `network.rs` | `serverAllowsCrawling` and CRAWL come from the server. |
+| Swing attack / mining by hand | `SwingTracker` | Done | `swing_tracker.rs`, `src/game/hands.rs` | On a server through the `remote_*` calls; in single player (no connection) through local twins (`local_start_destroy_block`/`local_continue_attack`/`local_set_destroy_delay` in `items/hand.rs`, `attack_mob` for hits). `blockDust` and the dig-sound reset are no-ops, as in 1.18. |
+| Held trigger keeps the break (standing) | `Minecraft.continueAttack` patch | Done | `interaction_actions.rs` (`KEEP_BREAK_ON_RELEASE`), `first_person.rs` (`keep_destroy_on_release`) | Both paths: server (`remote_continue_attack`) and single player (`Clicks::continue_attack`). |
+| Interact by touch | `InteractTracker` | Done | `interact_tracker.rs`, `hands.rs` | The usable block/item lists are guessed by name. The bucket aim override is not wired. |
+| Hotbar touch on wrist/hand | `MCVR.processHotbar`, `Gui` patch | Done | `hands.rs::hotbar_touch`, `events.rs` | Honours `vrTouchHotbar`, seated, claw climbing; the touched slot is framed on the HUD. |
+| Roomscale bow | `BowTracker` | Done | `bow_tracker.rs`, `hands.rs`, mixin `look` | DRAW goes to the server (single player too). |
 | Eat/drink by mouth | `EatingTracker` | Done | `eating_tracker.rs`, `hands.rs` | n/a |
-| Backpack (over-shoulder item swap) | `BackpackTracker` | Done | `backpack_tracker.rs`, `hands.rs` | n/a |
-| Teleport (arc, limits, fallback) | `TeleportTracker`, `VRMovementStyle` | Partial | `teleport_tracker.rs`, `src/game/teleport.rs`, mixin `arc` | Arc, landing and limited survival teleport are done. Missing: `keyTeleportFallback` (left trigger pulls forward when teleport is off) and `keyToggleMovement`. The server's teleport limits and override packets are missing. The arc ignores interaction shapes and world-border/entity collisions. |
-| Rowing | `RowTracker` | Done | `row_tracker.rs`, `src/game/vehicles.rs` | n/a |
-| Horse | `HorseTracker` | Done | `horse_tracker.rs`, `vehicles.rs` | Inactive in Vivecraft too (`isActive` false). |
-| Vehicle rotation / roomscale dismount | `VehicleTracker` | Done | `vehicle_tracker.rs`, `vehicles.rs`, `xr.rs` `Layout.turn` | n/a |
-| Spyglass held to the eye | `TelescopeTracker` | Ported-not-wired | `telescope_tracker.rs`, `vehicles.rs::vivecraft_telescope_views` (`#[allow(dead_code)]`) | The state is computed, but no renderer draws the scope views (SCOPEL/SCOPER passes). |
-| Handheld screenshot camera | `CameraTracker` | Ported-not-wired | `camera_tracker.rs`, held in `hands.rs` "never touched" | Nothing shows, moves or fires it. There is no camera render pass or screenshot. |
-| VRPlayer room/world bookkeeping | `VRPlayer` (worldScale, room origin, `vrdata_*`) | Partial | spread over `body.rs`, `teleport.rs`, horizon-xr anchor | `worldScale` is fixed at 1 in body.rs, but `teleport.rs` reads the setting (inconsistent). The room origin is pinned near the game's eye height (horizon-xr `anchor.y` clamp), so it does not sit on the floor (see §5). |
-| Item-specific helpers (claws, boots, telescope ids) | `ClimbTracker.isClaws`, `JumpTracker.isBoots` | Partial | trackers | Claws and boots are Vivecraft server items (custom-named items). They never match. |
+| Backpack | `BackpackTracker` | Done | `backpack_tracker.rs`, `hands.rs` | Claws check wired. |
+| Teleport (arc, limits, fallback, toggle) | `TeleportTracker`, `VRMovementStyle` | Done | `teleport_tracker.rs`, `src/game/teleport.rs`, mixin `arc` | The server's limits/overrides apply. Single player supports teleport again (the loopback answers VERSION). The arc ignores interaction shapes and the world border. |
+| Rowing / horse / vehicle rotation | `RowTracker`, `HorseTracker`, `VehicleTracker` | Done | `src/game/vehicles.rs` | `HorseTracker` is inactive in Vivecraft too. |
+| Spyglass at the eye | `TelescopeTracker` + SCOPEL/SCOPER | Done | `vehicles.rs`, `crates/horizon-client-render/src/gfx/xr_scope.rs` | n/a |
+| Handheld screenshot camera | `CameraTracker`, `VRHotkeys` | Ported-not-wired | `camera_tracker.rs` | No camera model, render pass or screenshot; the radial items only log. |
+| VRPlayer room/world bookkeeping | `VRPlayer` (worldScale, room origin) | Done | `xr.rs` (`world_scale`, `camera_y`), horizon-xr anchor | worldScale follows a server's override. |
 
 ## 2. Screen handlers and GUI (`gameplay.screenhandlers`, `gui`, `gui.framework`)
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| GUI quad placement (open in front, follow face) | `GuiHandler.onScreenChanged/applyGUIModelView` | Partial | `src/gameplay/screenhandlers/gui_handler.rs`, `src/game/xr.rs` | `xr.rs` always passes `ScreenKind::Other`, so Chat, Book/Sign, BlockContainer and Win placements never happen. `hit_block: None` means `guiAppearOverBlock` (the chest GUI over the chest) never happens. `in_menu_room` is always false. |
-| HUD on wrist / hand / head | `GuiHandler` HUDLock | Done | `gui_handler.rs`, `xr.rs`, `crates/horizon-client-render/src/gfx/xr_gui.rs` | `hudOcclusion` (HUD drawn through blocks) and `seatedHudAltMode` are not read. |
-| Laser/controller mouse on screens | `GuiHandler.processGui` | Partial | `gui_handler.rs::process_gui`, `xr.rs::gui_cursor`, `crates/horizon-xr/src/input.rs` | Only the main hand points, and only its trigger clicks. Vivecraft's GUI action set is missing: A = right click, right grip = middle click, left grip = Shift (shift-click), right stick = scroll (`guiScrollAxis`). Starling has grip = right click and no scroll at all, because the wheel was removed in the ChatGPT 12-08 edit. |
-| Radial menu | `RadialHandler`, `GuiRadial`, `TwoHandedScreen` | Partial | `radial_handler.rs`, `src/gui/gui_radial.rs`, `src/game/radial.rs`, mixin `hud` | The menu, hover haptics and vanilla keys work. Every `vivecraft.key.*` item logs "not hooked up yet", and that is 4 of the 8 default items: `rotateLeft`, `rotateRight`, `toggleHandheldCam`, `togglePlayerList`, plus `quickTorch`. Hold mode (`radialModeHold`) works. The alt set (`vrRadialItemsAlt` with the Shift hand) is unverified. |
-| Flat VR keyboard | `KeyboardHandler`, `GuiKeyboard` | Done | `keyboard_handler.rs`, `src/gui/gui_keyboard.rs`, `radial.rs` | `physicalKeyboard` is forced to false. |
-| 3D physical keyboard | `PhysicalKeyboard` | Ported-not-wired | `src/gui/physical_keyboard.rs` (883 lines) | Never drawn or hit-tested. `radial.rs` forces the flat keyboard, but Vivecraft's default is `physicalKeyboard = true`. Themes, the scale and press haptics are already ported. |
-| VR Settings screens | `GuiMainVRSettings` + `gui.settings.*` | Partial | `src/gui/settings/mod.rs`, `src/game/settings_page.rs` | Main, HUD, Render/Optics, Other HUD, Standing, Roomscale, Controls, Seated, Teleport, FreeMove and MenuWorld are done. **Missing**: `GuiRadialConfiguration`'s item editor and `GuiRadialItemsList` (only the hold-mode toggle exists, so the radial items can't be changed). `GuiQuickCommandEditor` is empty (no text boxes). `GuiQuickCommandsList` and `GuiQuickCommandsInGame` are missing. Many options shown on the screens are not read by the game (see §6). |
-| Tooltips | `VRTooltipManager`, `TooltipProviderVROptions` | Done | `settings_page.rs` | n/a |
-| Option widgets/layout | `GuiVROptionsBase`, `VROptionLayout`, `VROptionEntry`, buttons/sliders | Done | `src/gui/framework/*` | n/a |
-| VR pause menu | `PauseScreen` patch | Missing | n/a | The Chat, Social, Commands (quick commands), Overlay, Profiler, Screenshot and Calibrate Height buttons are missing. |
-| VR button on Options | `OptionsScreen` patch | Done | `xr.rs::register` (`mod_page`) | Hosted in FOV's place. |
-| Chat/book/sign screens | `ChatScreen`, `BookEditScreen`, `SignEditScreen` patches | Partial | `radial.rs` (`autoOpenKeyboard`) | The keyboard opens on focus, but the screen-specific placement is missing (see GuiHandler). |
-| Container screens (inventory shift-click, drag) | `AbstractContainerScreen`, `CreativeModeInventoryScreen` patches | Partial | n/a | No GUI Shift binding. In Vivecraft, X closes an open inventory and chat toggles (`processBindings`). Unverified here. |
-| HUD icons / mouse quad | `Gui.renderViveHudIcons`, `drawMouseMenuQuad` | Partial | horizon-xr draws its own cursor | The VR HUD icons (movement-mode indicator) are missing. |
-| Chat notifications | `ClientPacketListener` patch, `chatNotifications` | Missing | n/a | No haptic or sound on chat while in the world. |
+| GUI quad placement per screen kind | `GuiHandler.onScreenChanged/applyGUIModelView` | Done | `gui_handler.rs`, `xr.rs`, `crates/horizon-xr/src/ext.rs` (`set_screen`) | Chat, book/sign, a block's container over its block, credits; title screens use the same placement. |
+| HUD on wrist / hand / head, occlusion | `GuiHandler` HUDLock, `hudOcclusion` | Done | `gui_handler.rs`, `xr.rs`, `xr_gui.rs` | `seatedHudAltMode` unverified. |
+| Laser and the GUI action set | `GuiHandler.processGui`, `/actions/gui` | Done | `xr.rs::gui_cursor`, `crates/horizon-xr/src/input.rs` | Right trigger click, A right click, right grip middle, left grip Shift, right stick discrete scroll; only the main hand points (QuestCraft). |
+| Menu button on screens (Escape) | `MCVR.processBindings` `keyMenuButton` with `mc.screen != null` | Done | `src/game/radial.rs::vivecraft_menu_escape` | Y's short press (B reversed) presses Escape, then hides the keyboard. Guess: SteamVR's long press taken as 0.5 s. |
+| Radial menu | `RadialHandler`, `GuiRadial`, `TwoHandedScreen` | Done | `radial_handler.rs`, `gui_radial.rs`, `radial.rs` | rotateLeft/Right, togglePlayerList, quickTorch, toggleMovement work; the camera items only log. |
+| Flat VR keyboard | `KeyboardHandler`, `GuiKeyboard` | Done | `radial.rs` | n/a |
+| 3D physical keyboard (default) | `PhysicalKeyboard` | Done | `physical_keyboard.rs`, `view.rs` | Drawn as world triangles; unverified in the headset. |
+| VR Settings screens | `GuiMainVRSettings` + `gui.settings.*` | Done | `src/gui/settings/mod.rs`, `settings_page.rs` | Radial configuration and quick-command editors included. Profiles missing (§6). |
+| VR pause menu | `PauseScreen` patch | Done | `src/game/pause.rs`, mixin `pause` | Profiler greyed. |
+| Chat notifications | `ClientPacketListener` patch | Done | `events.rs` | Only on a server connection's chat (single player's own chat lines don't notify). |
+| HUD icons (movement-mode indicator) | `Gui.renderViveHudIcons` | Missing | n/a | n/a |
+| Container screens | `AbstractContainerScreen` patches | Partial | GUI Shift via `gui_shift` | X closing an open inventory unverified. |
 
-## 3. Rendering (`render.*`, `GameRenderer`/`LevelRenderer`/`ItemInHandRenderer` patches)
+## 3. Rendering
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| Stereo eyes, per-eye projection | `VRRenderer`, `VRPassHelper`-equivalent in `GameRenderer`/`Minecraft.renderSingleView` | Done (Starling-native) | `crates/horizon-client-render/src/gfx.rs` (`xr_eye`), `xr_bridge.rs` | Not a Vivecraft port. `renderScaleFactor`, `useFsaa`, `vrUseStencil` (hidden-area mesh) and `monoFov` are unused. |
-| Hands/arms on the controllers | `VRArmRenderer`, `renderVRHand_Main/Offhand`, `ItemInHandRenderer.transformFirstPersonVR`, `VivecraftItemRendering` | Done | `crates/horizon-client/src/game/interface/frame_geometry.rs`, `crates/horizon-client-render/src/gfx/xr_hand.rs` | `thirdPersonItems` is not read. No fade of the hand inside opaque blocks (`isInsideOpaqueBlock`). Per-hand swing animations (`VRFirstPersonArmSwing`) are unverified. |
-| Controller models | `VRWidgetHelper` / OpenVR render models | Done (Starling-native) | `crates/horizon-xr/src/models.rs`, `hands.rs` | n/a |
-| In-world crosshair at the hit point | `GameRenderer.renderCrosshairAtDepth`, `crosshairScale`, `renderInGameCrosshairMode` | Missing | n/a | The 2D crosshair is correctly hidden on the headset (`hud_room.rs` `xr_aim().is_none()`), but no 3D crosshair is drawn where the ray hits. |
-| Block outline from the controller | `renderBlockOutlineMode` | Partial | the pick ray is `game.rs::xr_aim` | The outline follows the right controller. The `renderBlockOutlineMode` setting is not read. |
-| Teleport arc | `GameRenderer.renderTeleportArc` | Done | `teleport.rs::draw_vivecraft_teleport_arc`, mixin `arc` | n/a |
-| Blue circle buddy (feet marker) | `renderVrShadow`, `vrShowBlueCircleBuddy` | Missing | n/a | n/a |
-| Face in block / fire / underwater overlays in VR | `renderFaceOverlay`, `renderFaceInBlock`, `renderFireInFirstPerson`, `renderVRSelfEffects`, `insideBlockSolidColor` | Missing | n/a | Head-in-wall blackout (anti-x-ray) and fire around the view. Unverified whether vanilla overlays land on the HUD quad instead. |
-| FOV reduction (comfort vignette) | `Minecraft` patch, `useFovReduction` | Missing | n/a | n/a |
-| Self player body / shadow | `LevelRenderer` patch `shouldRenderSelf`, `VRPlayerModel(_WithArms)`, `VRPlayerRenderer`, `PlayerModelController`, `render.ik` | Missing | n/a | n/a |
-| Other VR players' poses (heads/arms) | `PlayerModelController` + network | Missing | n/a | Needs the network protocol (§7). |
-| Spyglass scope view | `VRRenderer` SCOPEL/SCOPER passes, `SpecialItemRenderer` | Ported-not-wired | `vehicles.rs` `TELESCOPE` | No render pass. |
-| Handheld camera / third-person camera widgets | `VRWidgetHelper`, `VRHotkeys`, `CameraTracker` | Missing | n/a | n/a |
-| Desktop mirror, mixed reality, third-person mirror | `Minecraft.copyToMirror/doMixedRealityMirror`, `VRShaders` | N/A | n/a | Settings are kept so profiles load. |
-| Menu world | `menuworlds.MenuWorldRenderer/Exporter/Downloader/FakeBlockAccess` | Partial (stand-in) | `crates/horizon-xr/src/backdrop.rs` (title panorama cube) | No real 3D menu world, no export/download. `menuWorldSelection` and the "refresh" and "load new" buttons are no-ops. |
-| Menu room (jrbudda/techjar room) | `renderJrbuddasAwesomeMainMenuRoomNew` | Partial (stand-in) | backdrop cube | n/a |
-| Clip planes / near-plane / `setupRVE` | `GameRenderer` patch | Done (Starling-native) | gfx | n/a |
-| Shaders (OptiFine) | `ShaderHelper`, OptiFine patches | Done (Starling-native) | `gfx` pack eyes (commit 884fe9c7d8) | n/a |
-| Debug renders | `renderSwingDebug`, `renderDebugAxes`, `OpenGLdebugging` | Missing | n/a | Dev-only. |
+| Stereo eyes at the headset's eye size | `VRRenderer`, `renderScaleFactor` | Done (Starling-native) | `crates/horizon-client-render/src/gfx.rs`, `crates/horizon-xr/src/lib.rs` | Per-eye TAA and pack history (other worker). `useFsaa`, `vrUseStencil` (hidden-area mesh), `monoFov` unused. |
+| Hands/arms on the controllers, item offsets, arm fade, menu hand | `VRArmRenderer`, `ItemInHandRenderer`, `VivecraftItemRendering`, `renderMainMenuHand`, `getItemFade` | Done | `frame_geometry.rs`, `xr_hand.rs`, `xr_view.rs` | `thirdPersonItems` not read. Per-hand swing animations unverified. |
+| In-world crosshair, block outline mode, shadow | `renderCrosshairAtDepth`, `renderBlockOutlineMode`, `renderVrShadow` | Done | `xr_view.rs`, `xr_marks.rs`, `view.rs` | n/a |
+| Head in block, per-eye post effects, FOV reduction | `renderFaceInBlock`, `postprocesseye`, `fovreduction.fsh` | Done | `xr_marks.rs`, `xr_view.rs` | Fire around the view unverified. |
+| Teleport arc | `renderTeleportArc` | Done | `teleport.rs`, mixin `arc` | n/a |
+| No view bob / hurt tilt / nausea spin | `GameRenderer` patch | Done | `crates/horizon-client/src/game.rs` camera | n/a |
+| Self body / other VR players' bodies | `VRPlayerModel(_WithArms)`, `VRPlayerRenderer`, `PlayerModelController`, `render.ik` | Missing | n/a | Other players' poses arrive (UBERPACKET) but nothing draws them. |
+| Menu world | `menuworlds.*` | Partial (stand-in) | `crates/horizon-xr/src/backdrop.rs` | Vivecraft's dirt menu room is drawn; no 3D menu world, export or download. |
+| Desktop mirror, mixed reality | `copyToMirror`, `VRShaders` | N/A | n/a | n/a |
+| Trident charge haptic | `VivecraftItemRendering` Spear case | Done | `events.rs::vivecraft_trident_charge_haptic` | Guess: partial tick taken as 0. |
 
-## 4. Provider, input bindings, haptics (`provider.*`, `MCVR`, `VRInputAction*`)
+## 4. Provider, bindings, haptics
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| Poses to the mod (HMD, eyes, controllers) | `MCVR.updatePose`, `hmdSampling`, histories | Done | `src/provider/mcvr.rs`, `xr.rs::layout`, `body.rs` histories | Grip poses are not bound: the aim pose stands in for the "hand" pose (`xr.rs`). Histories are sampled at 20 Hz, not at the frame rate. |
-| Action sets (global/ingame/gui/keyboard/contextual/mod) and SteamVR binding files | `VRInputActionSet`, `VRInputAction`, `oculus_defaults.json` | Partial (hard-coded) | `crates/horizon-xr/src/input.rs` (`world` layout), `mcvr::Buttons` | The bindings are hard-coded and cannot be rebound. They differ from `oculus_defaults.json`: the GUI set is missing (above), Y-long for the keyboard is missing, and `teleportFallback` is missing. `allowAdvancedBindings`, `HandedKeyBinding`/`reverseHands` remapping and `TrackpadSwipeSampler` are missing. |
-| Vivecraft key mappings | `MCVR.keyXxx`, `processBindings` | Partial | `radial.rs`, `teleport.rs`, horizon-xr | Done: radialMenu, toggleKeyboard, teleport, hotbarNext/Prev (grips), vrInteract. **Missing**: rotateLeft/Right/Free/Axis as configurable bindings, walkabout, freeMoveRotate/Strafe, quickTorch, toggleMovement, togglePlayerList, toggleHandheldCam/quickHandheldCam, moveThirdPersonCam, swapMirrorView, exportWorld, ingameMenuButton (pause is mapped directly), teleportFallback. |
-| Snap / smooth turn | `MCVR.processBindings` rotate, `worldRotationIncrement`, `xSensitivity`, `keyholeX` | Partial | `crates/horizon-xr/src/lib.rs` (`SNAP = 45.0`) | `vrWorldRotationIncrement` is not read. Smooth turn (increment 0) and the rotateFree/walkabout grab-turn are missing. |
-| Haptics | `HapticScheduler`, `triggerHapticPulse` | Partial | `src/game/trackers.rs::vivecraft_haptic_pulse`, `horizon_xr::haptic_pulse` | Tracker, radial and keyboard pulses work. **Missing**: world-event pulses (`LevelRenderer.levelEvent` door/trapdoor/anvil, etc.), the death pulse (`LocalPlayer.die`), the fishing bite (`FishingHook`), chat notifications and `HapticMusicPlayer`. |
-| Reset origin | `MCVR.resetPosition` | Done | `mcvr::request_reset_position`, `xr.rs`, `horizon_xr::reset_origin` | n/a |
-| Reverse hands | `reverseHands` | Partial | `xr.rs` swaps controllers for the mod | The game's pick ray, attack and use stay on the right controller (`game.rs::xr_aim` uses `hand_aim(1)`). The pad mapping does not swap either. |
-| Hardware detection | `HardwareType` | N/A | n/a | Quest only. |
-| OpenVR/OVR backends | `provider.openvr_jna.*`, `provider.ovr_lwjgl.*` | N/A | horizon-xr (OpenXR) | n/a |
-| Kat Walk / Infinadeck | `utils.external.*` | N/A | n/a | n/a |
-| InputSimulator | `InputSimulator` | Done (stand-in) | `radial.rs` (`ime_commit`, `control_key_down`, `click_mapping`) | n/a |
+| Poses, histories | `MCVR.updatePose`, histories | Done | `src/provider/mcvr.rs`, `xr.rs`, `body.rs` | Aim pose stands in for the grip pose; histories sampled at 20 Hz. |
+| Bindings (`oculus_defaults.json`, reversed) | `VRInputActionSet`, `VRInputAction` | Partial (hard-coded) | `crates/horizon-xr/src/input.rs`, `movement.rs::vivecraft_reversed_pad`, `radial.rs` | Defaults and reversed defaults hard-coded, no rebinding. Contextual action-set priority is emulated per action (interact, claw grab); the grips' hotbar step isn't suppressed by `keyClimbeyJump`. A short menu press that only closes the radial or the keyboard in the world still also pauses (the VR layer's Start). |
+| Key mappings | `MCVR.keyXxx`, `processBindings` | Partial | `radial.rs`, `teleport.rs`, `movement.rs` | Missing: walkabout, rotateFree grab-turn, moveThirdPersonCam, swapMirrorView, exportWorld, the camera keys. |
+| Snap / smooth turn, keyhole (seated) | `processBindings` rotate | Done | `crates/horizon-xr/src/lib.rs`, `xr.rs` | n/a |
+| Haptics | `triggerHapticPulse` | Done | `trackers.rs`, `events.rs` | `HapticMusicPlayer` missing (unused by default). |
+| Reset origin, reverse hands | `resetPosition`, `reverseHands` | Done | `xr.rs`, mixins `aim`/`pad` | n/a |
+| InputSimulator | `InputSimulator` | Done (stand-in) | `radial.rs` | n/a |
 
 ## 5. Locomotion and play modes
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| Free move: controller direction | `VivecraftMovementInput`, `FreeMove.CONTROLLER` | Done | `crates/horizon-xr/src/input.rs::steer`, `lib.rs` | Always on. It ignores `vrFreeMoveMode`. |
-| Free move: HMD / room / run-in-place | `FreeMove.HMD/ROOM/RUN_IN_PLACE` | Partial | `body.rs` (run in place only) | The HMD direction mode is missing. Run-in-place still gets the controller steer from horizon-xr. ROOM is unclear. |
-| Analog movement / auto-sprint / speed multiplier / inertia / walk-up-blocks | `VivecraftMovementInput`, `LocalPlayer` patch (`moveRelative`, `doDrag`, `getMuhSpeedFactor`), `VRPlayer` walkUpBlocks | Missing | n/a | `autoSprint` (default on, threshold 0.9), `walkUpBlocks` (default on: auto step up one block), `inertiaFactor`, `movementSpeedMultiplier` and `analogMovement` are never read. |
-| Roomscale walking | `VRPlayer.doPlayerMoveInRoom` | Done (Starling-native) | `crates/horizon-xr/src/lib.rs` anchor, `crates/horizon-client/src/game/network/remote/mod.rs` `room_offset` | n/a |
-| Real height (room floor = world floor) | `VRPlayer` room origin at the feet, `AutoCalibration`, `worldScale` | Partial | horizon-xr `anchor.y` clamp | The camera stays near the game's eye height (`UP`/`DOWN` clamp). Vivecraft puts the room floor on the player's feet, so your real head height is the camera height. Manual calibration (pause-menu "Calibrate Height") is missing. `worldScale` is not applied. |
-| Seated mode | `seated`, `GuiSeatedOptions`, `seatedUseHMD`, `keyholeX`, `xSensitivity`, seated turning | Partial | settings plus a few `seated` checks (`body.rs`, `teleport.rs`, `vehicles.rs`, `trackers.rs`) | horizon-xr has no seated mode: no keyhole look-turn, no seated HUD, no seated free-move direction. Toggling Play Mode changes tracker behaviour only. |
-| Standing origin offset | `allowStandingOriginOffset`, `originOffset` | Missing | n/a | n/a |
-| Fly mode direction | `vrFreeMoveFlyMode` | Missing | n/a | n/a |
+| Free move per `vrFreeMoveMode`, analog, auto-sprint, inertia, walk-up-blocks | `VivecraftMovementInput`, `LocalPlayer` patch | Done | `movement.rs`, mixins `move`/`face` | Guesses noted in the code (friction, step modifier). |
+| Roomscale walking, real height, world scale | `doPlayerMoveInRoom`, room origin at the feet | Done | horizon-xr anchor, `xr.rs` (`camera_y`) | Roomscale step-up while walking in the room (`doPlayerMoveInRoom`'s 0.1 m steps) unverified. |
+| Seated mode | `seated`, keyhole, `seatedFreeMove` | Done | `xr.rs`, horizon-xr `apply_seated` | Guesses on keyhole source. |
+| Height calibration | `AutoCalibration.calibrateManual` | Done | `xr.rs::vivecraft_calibrate_height`, pause page | n/a |
+| Standing origin offset, fly direction | `allowStandingOriginOffset`, `vrFreeMoveFlyMode` | Missing | n/a | n/a |
 
-## 6. Settings (`settings.*`)
+## 6. Settings
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| All options, defaults, `optionsvr.txt` load/save | `VRSettings`, `OptionEnum`, `SettingField` | Done | `src/settings/vr_settings.rs`, `vr_options.rs`, `settings_page.rs::STORE` | n/a |
-| Language strings | `LangHelper` | Done | `src/settings/lang.rs` | en_us only. |
-| Profiles | `settings.profile.ProfileManager/Reader/Writer` | Missing | n/a | Only the one `optionsvr.txt`. |
-| Auto/manual height calibration | `AutoCalibration` | Partial | `sneak_tracker.rs::get_player_height` | `calibrateManual` is missing. |
-| VR hotkeys (desktop debug keys, camera move) | `VRHotkeys` | N/A / Missing | n/a | n/a |
-| Options shown but never read by the game | n/a | Ported-not-wired | n/a | `vrWorldRotationIncrement`, `walkUpBlocks`, `autoSprint(Threshold)`, `inertiaFactor`, `movementSpeedMultiplier`, `analogMovement`, `seatedhmd`, `xSensitivity`, `keyholeX`, `fovReduction*`, `bcbOn`, `crosshairScale`, `renderInGameCrosshairMode`, `renderBlockOutlineMode`, `hudOcclusion`, `vrTouchHotbar`, `shouldRenderSelf`, `thirdPersonItems`, `rightclickDelay`, `chatNotifications(+Sound)`, `vrQuickCommands`, `worldScale` (in body.rs), `menuWorldSelection`, `renderScaleFactor`, `monoFov`, `allowStandingOriginOffset`, `originOffset`, `insideBlockSolidColor`, `smoothRunTickCount`, `hrtfSelection`, plus the mirror and mixed-reality options (N/A). |
+| Options, defaults, `optionsvr.txt` | `VRSettings` | Done | `src/settings/*` | Still unread: `rightclickDelay`, `shouldRenderSelf`, `thirdPersonItems`, `menuWorldSelection`, `monoFov`, `allowStandingOriginOffset`, `insideBlockSolidColor`, `hrtfSelection`, mirror options (N/A). |
+| Profiles | `settings.profile.*` | Missing | n/a | Only one `optionsvr.txt`. |
+| Language | `LangHelper` | Done | `src/settings/lang.rs` | en_us only. |
 
-## 7. Network and server support (`api.*`, server patches)
+## 7. Network and server support
 
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| `vivecraft:data` channel and handshake (VERSION, REQUESTDATA) | `NetworkHelper`, `ClientPacketListener` patch | Missing | n/a | Every `serverAllows*` and `isLimitedSurvivalTeleport` value is guessed (`body.rs`, `teleport.rs`). |
-| Pose upload (HEADDATA, CONTROLLER0/1DATA, UBERPACKET, HEIGHT, WORLDSCALE, ACTIVEHAND) | `NetworkHelper.sendVRPlayerPositions/sendActiveHand` | Missing | n/a | Without it, Vivecraft servers can't aim arrows or projectiles from the hand, and other players don't see your arms or head. |
-| DRAW (bow), MOVEMODE, TELEPORT, CLIMBING, CRAWL, SETTING_OVERRIDE | `NetworkHelper`, `ServerGamePacketListenerImpl` patch | Missing | n/a | Server teleport validation, claws/boots, crawl permission, server-forced limits. |
-| Look override for use (bow) | `NetworkHelper.overrideLook` | Done (client-side stand-in) | mixin `look` → `hands.rs::vivecraft_bow_look` | Bow only. Thrown items, tridents, crossbows and buckets use the controller look from `interaction_rotation` but leave from the head position server-side. |
-| Integrated server VR support (singleplayer) | `ServerVivePlayer`, `AimFixHandler`, projectile/`ServerPlayer`/`EnderMan`/`FishingHook`/`CrossbowItem`/`Boat` patches | Missing | n/a | Projectiles spawn at the head, not the hand. Endermen don't consider HMD gaze. Boats don't take rowing server-side (the client does it, see RowTracker). |
-| Other VR players' rendering data | `PlayerModelController` | Missing | n/a | n/a |
-| Patreon hats/capes | `PatreonReceiver` | Missing | n/a | Cosmetic. |
+| `vivecraft:data` 1.18 protocol (client) | `NetworkHelper`, `ClientPacketListener` patch | Done | `src/network/mod.rs`, `src/game/network.rs`, mixins `net_receive`/`net_send`/`net_tick` | VERSION, REQUESTDATA, poses, WORLDSCALE, HEIGHT, ACTIVEHAND, DRAW, TELEPORT, CLIMBING, CRAWL, SETTING_OVERRIDE; the serverplugin / noserverplugin / calibrateheight chat lines. Modern (1.20+) Vivecraft servers speak a newer protocol (§10). |
+| Single player as a Vivecraft server | integrated server + local channel | Done | `network.rs` (`LOCAL` loopback) | The host's packets reach the server's handler directly; handshake on each new world/dimension. |
+| Server side: `ServerVivePlayer`, projectiles from the hand | `ServerGamePacketListenerImpl`, `AbstractArrow`, `ThrowableProjectile`, `Projectile.shootFromRotation`, `CrossbowItem` patches | Done | `server_vive_player.rs`, `network.rs`, mixins `vive_server`/`vive_aim`/`vive_trident` | Host and LAN guests: arrows, crossbow bolts, throwables, tridents. |
+| `AimFixHandler` (uses from controller 0) | `AimFixHandler` | Partial | `movement.rs::vivecraft_aim_fix_look` | Single player host: placements face controller 0's look. Not the position/eye-height swap; LAN guests' packets have no restore hook after `lan_guest_packet`, so they get none. |
+| Trident return to the hand (loyalty) | `ThrownTrident` patch | Missing | n/a | Returns to the eyes. |
+| Other server patches | `FishingHook`, `EnderMan` (HMD gaze), `ServerPlayer`, `Boat` | Missing | n/a | Fishing bobber cast from the hand, enderman stare by the headset. |
+| Other players' VR data on the client | `PlayerModelController` | Ported-not-wired | `network/mod.rs` (UBERPACKET decode) | Nothing renders it. |
 
-## 8. Vanilla behaviour changes (patches / "mixins")
+## 8. Vanilla behaviour changes
 
 | Behaviour | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
-| Crosshair ray from the main controller | `MCVR.updateAim` + `GameRenderer.pick` patch | Partial | `crates/horizon-client/src/game.rs::xr_aim` | Always the right hand (ignores `reverseHands`). |
-| Attack/swing by hand | `SwingTracker`, `Minecraft` patch | Done | `hands.rs` | n/a |
-| Item use from hand | `Minecraft.startUseItem` patch, `rightclickDelay` | Partial | `game.rs::interaction_rotation`, `hands.rs` | `rightclickDelay` is not read. |
-| Release-use held for bow/eating | `Minecraft.handleKeybinds` patch | Done | `hands.rs` (`forced_use`) | n/a |
-| Clear block-hit delay | `SwingTracker`/`MultiPlayerGameMode` | Done | `hands.rs` → `remote_set_destroy_delay` | n/a |
-| Interaction with entities by touch | `InteractTracker` | Done | `hands.rs` | n/a |
-| Sleeping / bed (room realign) | `LocalPlayer`, `GameRenderer` patches | Missing | n/a | Unverified. Nothing is VR-specific when lying in bed. |
-| Death screen placement + death haptic | `GuiHandler`, `LocalPlayer.die` | Partial | GuiHandler (generic placement) | No haptic. |
-| Screenshot (camera / pause button) | `Minecraft.grabScreenShot`, `CameraTracker` | Missing | n/a | n/a |
-| Chat open/close with keys | `MCVR.processBindings` | Partial | n/a | Unverified. |
-| Sound listener at the HMD, HRTF | `Library` patch, `hrtfSelection` | Missing/unverified | n/a | Check that the Starling audio listener follows the head pose, not the body yaw. |
-| Boat paddling | `Boat.controlBoat` patch | Done (client) | `vehicles.rs` | n/a |
-| Potion drinking / food by mouth | `PotionItem` patch, `EatingTracker` | Done | `hands.rs` | n/a |
-| Tutorial suppression | `Tutorial`, `OpenInventoryTutorialStep` patches | Missing | n/a | Cosmetic. |
-| Item pickup particle to the hand | `ItemPickupParticle` patch | Missing | n/a | Cosmetic. |
-| Fishing line from the hand | `FishingHookRenderer` patch | Missing (unverified) | n/a | The line likely starts at the vanilla hand position, not the controller. |
-| Guardian beam / mob renderer to HMD | `GuardianRenderer`, `MobRenderer`, `EntityRenderer` patches | Missing | n/a | Cosmetic. |
+| Crosshair ray from the main controller | `MCVR.updateAim`, `GameRenderer.pick` patch | Done | `game.rs::xr_aim`, mixin `aim` | n/a |
+| Item use along the hand | `startUseItem` patch, `getRightClickLookOverride` | Done | mixins `look`/`use_look`, `movement.rs` | `rightclickDelay` not read. Bucket override left out. |
+| Release-use held for bow/eating | `handleKeybinds` patch | Done | `hands.rs` | n/a |
+| Clear block-hit delay | `SwingTracker` | Done | `hands.rs` → `remote_set_destroy_delay` / `local_set_destroy_delay` | n/a |
+| Death haptic, fishing bite, door/anvil haptics | `LocalPlayer.die`, `FishingHook`, `LevelRenderer.levelEvent` | Done | `events.rs`, mixins `level_event`/`level_sound` | n/a |
+| Sleeping / bed realign | `LocalPlayer`, `GameRenderer` patches | Missing | n/a | Unverified. |
+| Screenshot | `grabScreenShot`, `CameraTracker` | Partial | pause page Screenshot | No camera. |
+| Sound listener at the HMD, HRTF | `Library` patch | Unverified | n/a | Check the listener follows the head. |
+| Fishing line / guardian beam / item pickup to the hand | renderer patches | Missing | n/a | Cosmetic. |
+| Tutorial suppression | `Tutorial` patches | Missing | n/a | Cosmetic. |
 
-## 9. Not applicable (no port planned)
+## 9. Not applicable
 
-`tweaker.*`, `reflection.*`, `utils.lwjgl.*`, OptiFine reflector patches, `provider.openvr_jna.*`/`ovr_lwjgl.*`, `main.VivecraftMain`,
-`physicalinventory.*` (unfinished in 1.18), `RenderConfigException`, `GLUtils`, the window/framebuffer patches (`MainTarget`, `RenderTarget`,
-`Window`, `GlStateManager`), and the desktop mirror and mixed-reality pipeline. Math utils (`utils.math.*`) are replaced by `glam` + `src/utils/math.rs`.
+`tweaker.*`, `reflection.*`, `utils.lwjgl.*`, OptiFine reflector patches, `provider.openvr_jna.*`/`ovr_lwjgl.*`,
+`main.VivecraftMain`, `physicalinventory.*` (unfinished in 1.18), `RenderConfigException`, `GLUtils`, the window/framebuffer
+patches, the desktop mirror and mixed reality. Math utils are `glam` + `src/utils/math.rs`.
 
-## 9b. Cross-check with the research notes (`C:\Users\Just_\Projects\vivecraft-research\`)
+## 10. Only in the newer multi-loader Vivecraft (VivecraftMod 1.20/1.21)
 
-These notes were written by another assistant. The citations below were spot-checked against the source, and they agree with the tables above. They also add these items:
-
-| Feature | Java source (per notes) | State | Rust location | What's missing |
-|---|---|---|---|---|
-| Menu hand (a pointer box replaces the arm while a screen, the keyboard or the touched hotbar is up) | `GameRenderer.renderMainMenuHand` (`GameRenderer.java.patch:1145-1203`), `LevelRenderer.java.patch:342-343`. Notes: `vivecraft-arms.md` §7 | Missing | n/a | horizon-xr draws its own controller models and laser instead. No 0.04×0.025×0.18 m box. |
-| Arm/item fade (attack-strength alpha, -0.25 inside a block, min 0.1) | `SwingTracker.getItemFade`, `ItemRenderer.java.patch:49-68`. Notes: `vivecraft-arms.md` §6 | Ported-not-wired | `swing_tracker.rs::get_item_fade` (tested) | Nothing calls it from `frame_geometry.rs`, so the hands always draw opaque. |
-| Hide both arms while drawing a bow | `vivecraft-arms.md` checklist 6 | Unverified | `frame_geometry.rs` | n/a |
-| Permanent look override (the server sees the yaw/pitch toward the crosshair point, a vehicle's steering, the shield hand, etc.) | `VRPlayer.doPermanantLookOverride` (`VRPlayer.java:562-626`). Notes: `-01` §3 | Partial | `pad/mod.rs::pad_look` sets yaw/pitch from the **head**, and `game.rs::interaction_rotation` aims uses only | Mob targeting, arrow-less facing, shield direction and sprint-swim direction differ from Vivecraft. |
-| Roomscale step-up while walking in the room (0.1 m steps up to 1 m with `walkUpBlocks`) | `VRPlayer.doPlayerMoveInRoom` (`VRPlayer.java:345-455`). Notes: `-01` §3 | Missing | horizon-xr anchor plus `remote/mod.rs` `room_offset` | Walking into a 1-block ledge in the room does not climb it. |
-| `maxUpStep` 1.0 with `walkUpBlocks` | `LocalPlayer.java.patch:362-410`. Notes: `-03` §5 | Missing | n/a | See gap 6. |
-| Free-move yaw source per mode; inertia via `doDrag`; flying ×5 Y | `LocalPlayer.java.patch:549-700` (`moveRelative`). Notes: `-03` §5 | Partial | horizon-xr `steer` (controller only) | See gaps 6-7. |
-| Analog stick rescale under the auto-sprint threshold; 0.05 deadzone; ×0.3 while sneaking | `VivecraftMovementInput`. Notes: `-03` §4 | Missing | n/a | See gap 6. |
-| FOV-reduction and per-eye overlay shader | `Minecraft.java.patch:1886-2075`, `fovreduction.fsh`. Notes: `-01` §8 | Missing | n/a | See gap 15. |
-| QuestCraft OpenXR: provider swaps the controller spaces for `reverseHands`; GUI fixed at 1280×720; no `gunAngle` | Notes: `-01` §9 | Partial | `xr.rs` swaps for the mod only | See gap 10. |
-
-The notes' setting defaults (`-05` §1), default Touch bindings (`-03` §2) and GUI placement constants (`-02` §2-3) are the quickest reference for gaps 1, 3, 9 and 18.
-
-## 10. Only in the newer multi-loader Vivecraft (github.com/Vivecraft/VivecraftMod)
-
-This list comes from knowledge of VivecraftMod 1.20/1.21 (Fabric/NeoForge). It was not checked against that repo in this audit, so verify before planning.
-
-- **Mixin-based** structure (`VRPassHelper`, `RenderPassManager`, `ClientDataHolderVR`, `VRState`) and **VR hot-switching** (VR on/off in game).
-- **Dual wielding**: both hands attack and use independently (off-hand swing attacks, off-hand item use from its own controller), with a server toggle.
-- **Player model/IK**: split arms (and legs), a full-body option with IK, `showPlayerModelArms`, and later **full-body tracking** with extra trackers. This matters for self-rendering and for how other players see you.
-- **Newer network protocol** (network versions, `IS_VR_ACTIVE`, `VR_SWITCHING`, `DUAL_WIELDING`, server config sync) and the **server config** (teleport limits, climbey, crawl, VR vs non-VR PvP damage and bow multipliers, hitbox tweaks). Modern Vivecraft servers expect this protocol, not the 1.18 one.
-- Public **Vivecraft API** for other mods.
-- Sodium/Iris compatibility (not relevant here).
-- Settings reorganised and extended: HUD options, keyboard options, `menuWorld` fallback panorama, show-held-item options, and many quality-of-life toggles.
+From knowledge, not checked against that repo: mixin structure and VR hot-switching, dual wielding, the split-arm/full-body
+player model with IK and FBT, the newer network protocol (network versions, `IS_VR_ACTIVE`, `DUAL_WIELDING`, server config
+sync) and server config, the public API, reorganised settings. A 1.21 Vivecraft server expects that protocol, not 1.18's.
 
 ---
 
-## Prioritised gaps (what a player notices in the headset)
+## Still missing, ranked (what a player notices in the headset first)
 
-1. **Snap-turn angle and smooth turn ignore the settings.**
-   horizon-xr hard-codes a 45° snap and has no smooth turn, so the "Rotation increment" slider does nothing. Sketch: `vrWorldRotationIncrement` (and `xSensitivity` for smooth turn) should reach the VR layer. Add `turn_increment: f32` and `smooth_turn_speed: f32` to `ext::Layout` (`crates/horizon-xr/src/ext.rs`) and fill them from `self.settings` in `mods/vivecraft/src/game/xr.rs::layout`. In `crates/horizon-xr/src/lib.rs`, replace `SNAP` with the layout's increment. When it is 0, turn continuously by `stick.x * speed * dt` (Vivecraft's `keyRotateAxis` branch of `MCVR.processBindings`). The radial items `rotateLeft`/`rotateRight` can then publish a one-shot turn through the same `Layout.turn` path (see 4).
-
-2. **No in-world crosshair.**
-   With the 2D crosshair (correctly) hidden, there is nothing to show where the controller points except the block outline, and entities get nothing. Sketch: port `GameRenderer.renderCrosshairAtDepth` as a new mixin `crosshair` on `Game::render_with` (`AFTER_CALL fill_world_geometry`, like `arc`), in a new `mods/vivecraft/src/game/crosshair.rs`. It draws a camera-facing textured quad (the GUI icons atlas crosshair) at the pick hit point, offset by the hit normal, scaled by `crosshairScale` and distance, and gated by `renderInGameCrosshairMode`. `crates/horizon-client/src/game.rs` needs a small accessor for the current hit position and normal. The same mixin should honour `renderBlockOutlineMode`.
-
-3. **Menu input set (scroll, shift-click, right/middle click) missing.**
-   Lists can't scroll, inventories can't shift-click, and A doesn't right-click. Sketch: in `crates/horizon-xr/src/input.rs`'s non-world branch, emit `Pointer::Wheel` from the right stick's y (Vivecraft's `guiScrollAxis`, with a deadzone and repeat), right-click on A, and middle-click on the right grip. Expose the left grip as a held Shift (a new `Pointer::Shift(bool)` or a key event in `crates/horizon-client/src/android.rs`'s pointer translation). Keep ChatGPT's no-gamepad-navigation rule: these are pointer events, not pad events.
-
-4. **Half the default radial menu does nothing.**
-   rotateLeft, rotateRight, toggleHandheldCam, togglePlayerList and quickTorch only log. Sketch: in `mods/vivecraft/src/game/radial.rs::vivecraft_press_binding`, map `rotateLeft`/`rotateRight` to a `±worldRotationIncrement` turn added to a static that `xr.rs::layout` adds to `Layout.turn`, as `vivecraft_take_vehicle_turn` does. Map `togglePlayerList` to the game's player-list toggle, and `quickTorch` to `MCVR` quickTorch (find a torch in the hotbar, select it, use it, switch back), using `hands.rs`' `VrGame` for the hotbar and use. Grey out `toggleHandheldCam` until the camera exists.
-
-5. **Real-height mismatch: the room floor is not the world floor.**
-   Crouching and standing tall only partly move the camera, and short or tall players see the world at the game's fixed eye height. Sketch: in `crates/horizon-xr/src/lib.rs`, stop clamping `anchor.y` to `h.y ± UP/DOWN` in standing (STAGE) mode. Put the anchor's y at the floor (0), so the eye offset given to the renderer is `h.y - player_eye_height`, as Vivecraft's room origin sits at the player's feet. Then make the game's eye pose follow the HMD (`crates/horizon-client-render/src/xr_bridge.rs` `Eye::offset`). Then add `AutoCalibration.calibrateManual` (a pause-menu or VR Settings button) to set `manualCalibration`, and apply `worldScale` consistently (`mods/vivecraft/src/game/body.rs::world_scale`, `teleport.rs`).
-
-6. **Walk-up-blocks (auto step) and auto-sprint missing.**
-   Both are on by default in Vivecraft, so players expect them. Sketch: in `crates/horizon-client/src/game/network/remote/mod.rs`'s local move, when `xr` is active and the mod's `walkUpBlocks` is set, use a step height of 1.0 instead of 0.6, as Vivecraft's `LocalPlayer` patch does via `VRPlayer`. For auto-sprint, in `crates/horizon-xr/src/input.rs` (or the game's pad move vector, `crates/horizon-client/src/game/interface/pad/mod.rs`), set sprint while the stick magnitude is ≥ `autoSprintThreshold`. The settings reach the game through a small published struct in `mods/vivecraft/src/provider/mcvr.rs` that `xr.rs` fills each frame.
-
-7. **Free-move direction mode ignored.**
-   HMD mode can't be chosen, and run-in-place still steers by controller. Sketch: add `steer: Option<SteerMode>` to `ext::Layout` (or a dedicated `ext` getter) and set it from `vrFreeMoveMode` in `xr.rs`. In `crates/horizon-xr/src/lib.rs` around the `input::steer` call (≈line 754), skip the steer for HMD (the game already walks along the head yaw) and for RUN_IN_PLACE and ROOM. Add `inertiaFactor` and `movementSpeedMultiplier` to `body.rs`'s velocity step later.
-
-8. **No 3D physical keyboard (Vivecraft's default).**
-   Sketch: the port exists in `src/gui/physical_keyboard.rs`. In `src/game/radial.rs`, stop forcing `physical_keyboard = false`. When it is true, build the keys' quads as world geometry (a new mixin like `arc`, or a third overlay quad per key row in `ext::Layout`). Hit-test each controller's tip against the key boxes (`PhysicalKeyboard.process`), and route its `KeyboardEvent`s through the existing `ime_commit`/`control_key_down` path and haptics.
-
-9. **Screen placement by kind (chat, book/sign, containers over the block).**
-   Sketch: give `ext::Frame` (`crates/horizon-xr/src/ext.rs`) a `screen_kind: u8` filled by the game when it opens a screen (`crates/horizon-client` screen enum → Chat/BookOrSign/BlockContainer/Win/Other). Add `hit_block: Option<[f32;3]>`, the last block the player used. In `src/game/xr.rs::context`/`begin`, map these to `ScreenKind` and `GuiContext.hit_block`, so `GuiHandler.on_screen_changed`'s `guiAppearOverBlock` branch runs.
-
-10. **Reverse hands only half works.**
-    The mod swaps controllers, but the pick, attack and use stay on the right controller. Sketch: in `crates/horizon-client/src/game.rs::xr_aim`, choose `hand_aim(if reverse {0} else {1})`, published from the mod via `mcvr`, or have horizon-xr take a `main_hand` from `ext::Layout`. Swap the trigger, A and grip roles in `crates/horizon-xr/src/input.rs`'s world layout to match `oculus_defaults_reversed.json`.
-
-11. **No Vivecraft network protocol.**
-    On Vivecraft servers, arrows, tridents and snowballs leave from the head, teleports may be rejected, claws, boots and crawl are unavailable, and other players see a stiff body. Sketch: new `mods/vivecraft/src/api/network_helper.rs` porting `NetworkHelper` (packet encode/decode for VERSION, REQUESTDATA, the UBERPACKET head/controller data, ACTIVEHAND, DRAW, TELEPORT, CLIMBING, CRAWL, MOVEMODE, SETTING_OVERRIDE). Add a game-side module `src/game/network.rs` and a mixin on the client's custom-payload handler and on the tick to send poses. It sets the `serverAllows*` flags currently guessed in `body.rs` and `teleport.rs`. This needs a `custom_payload` hook in `crates/horizon-client/src/game/network`.
-
-12. **Projectiles from the hand in singleplayer.**
-    Sketch: once (11) exists, port `ServerVivePlayer` and `AimFixHandler` into Starling's integrated server, so projectile spawn and aim (`AbstractArrow`, `ThrowableProjectile`, `ThrownTrident`, `FishingHook`, `CrossbowItem` patches) use the hand pose. As an interim client stand-in, extend the `look` mixin (`hands.rs::vivecraft_bow_look`) to tridents, crossbows and thrown items, which fixes direction but not origin.
-
-13. **World haptics missing.**
-    No buzz on door, trapdoor or anvil events, on death or on a fishing bite. Sketch: add a mixin on the client's level-event handler (`LevelRenderer.levelEvent` equivalent in `crates/horizon-client`) calling `fnr_vivecraft_trackers::vivecraft_haptic_pulse` with Vivecraft's table (1011–1014 → 250 µs, 1019–1021 → 750 µs both hands, 1030 → 500, 1031 → 1250 both, 1036 → 250) when within the "player near" distance. Add one on the local player's death (2000 µs both) and one on the fishing bobber's bite.
-
-14. **Spyglass shows nothing at the eye.**
-    Sketch: `vehicles.rs::vivecraft_telescope_views` is ready. In `crates/horizon-client-render/src/gfx.rs`, when a view is active, render an extra low-res pass from that hand's scope pose with the spyglass FOV into a texture, then draw it on the spyglass lens quad in `xr_hand` (Vivecraft's SCOPEL/SCOPER passes plus `SpecialItemRenderer`). Remove the `dead_code` allow.
-
-15. **No head-in-block blackout or comfort vignette.**
-    Leaning into a wall shows x-ray. Sketch: in `gfx.rs`'s per-eye pass, when the eye position is inside an opaque block (`ItemInHandRenderer.isInsideOpaqueBlock`), clear to black (or `insideBlockSolidColor`), as `renderFaceInBlock` does. Add `useFovReduction` as a radial vignette in `xr_gui.wgsl` scaled by stick movement (`fovRedutioncOffset`, `fovReductionMin`). Settings come via the published mcvr struct.
-
-16. **Radial menu and quick commands can't be configured.**
-    Sketch: port `GuiRadialConfiguration` (8 buttons, alt-set toggle, reset) and `GuiRadialItemsList` (a scroll list of all key mappings) into `src/gui/settings/mod.rs` with new `ScreenId`s. Give `QuickCommandEditor` its 12 text fields, using the game's edit boxes in `settings_page.rs`. Port `GuiQuickCommandsList` and `GuiQuickCommandsInGame` to send the commands as chat.
-
-17. **VR pause menu buttons.**
-    Sketch: Starling's pause screen gets mod buttons (like `mod_page::register`) for Chat (opens chat plus the keyboard), Commands (quick commands, 16), Screenshot, and Calibrate Height (5). This is a new hook in `crates/horizon-client-render` like `mod_page`, registered in `xr.rs::register`.
-
-18. **Missing bindings: teleport fallback, toggle movement, Y-long keyboard.**
-    Sketch: in `crates/horizon-xr/src/input.rs`, publish a long-press on Y (a `Buttons.secondary_long` flag) and handle it in `radial.rs` as `toggleKeyboard`. In `src/game/teleport.rs`, when teleport is disabled (free-move forced), treat the left trigger's analog value as forward movement (`keyTeleportFallback`). Add `toggleMovement` as a radial-assignable binding flipping `freeMoveDefault`.
-
-19. **Blue circle buddy and self body.**
-    Sketch: add a world-geometry mixin (as `arc`) drawing a translucent circle under the player's feet (`renderVrShadow`, `bcbOn`) in `src/game/teleport.rs` or a new `src/game/self_render.rs`. Later, port `VRPlayerModel_WithArms` and `PlayerModelController` to render your own body (`shouldRenderSelf`) and, with (11), other VR players.
-
-20. **Chat notifications.**
-    Sketch: hook the chat-message receive path in `crates/horizon-client` (a mixin like `hud`). When in the world with no screen open and `chatNotifications` is HAPTIC, SOUND or BOTH, pulse the off hand or play `chatNotificationSound`.
-
-21. **Hotbar touch feedback and option.**
-    Sketch: honour `vrTouchHotbar` in `hands.rs::hotbar_touch`. Publish the touched slot so the HUD draw (`crates/horizon-client/src/game/interface/hud_room.rs`) highlights it as Vivecraft's `Gui` patch does.
-
-22. **Seated mode.**
-    Sketch: give horizon-xr a seated flag from `ext::Layout`. In seated mode, turn with the keyhole (`keyholeX`, `xSensitivity`) when the head looks past the edge, walk along the HMD or controller per `seatedFreeMove`, and place the HUD with `seatedHudAltMode`. The trackers' `seated` checks already exist.
-
-23. **Menu world.**
-    Low priority, since the panorama cube is a reasonable stand-in. Sketch: port `MenuWorldRenderer` plus `MenuWorldExporter`'s file format to draw a saved world snapshot as world geometry in menus, and wire `menuWorldSelection` and the refresh and load buttons in `src/gui/settings/mod.rs`.
+1. **Nothing tested in the headset since `d578a4cf0e`.** Every batch since (turning, height, movement, crosshair, network,
+   eye size, this batch) is type-checked only. A build + scrcpy pass is the most valuable next step.
+2. **Self body and other VR players' bodies** (`VRPlayerModel_WithArms`, `PlayerModelController`, `shouldRenderSelf`):
+   the UBERPACKET data arrives but nobody draws it; your own body isn't drawn either.
+3. **Handheld camera** (`CameraTracker`, `VRHotkeys`, the camera radial items, screenshot from it).
+4. **Action-set priority leftovers**: the grips step the hotbar while `keyClimbeyJump` is enabled; a short menu press that
+   only closes the radial or keyboard in the world also pauses (horizon-xr's Start pulse). A small `ext` way for the mod to
+   veto the pause pulse and the grips' bumpers would fix both.
+5. **AimFix for LAN guests and the position swap**; **trident loyalty return to the hand**; **fishing bobber from the hand**;
+   **enderman stare by the HMD** (server patches).
+6. **Newer Vivecraft protocol** for 1.20+/1.21 servers (only 1.18's is spoken).
+7. **Profiles**, **HUD icons**, `rightclickDelay`, `thirdPersonItems`, `allowStandingOriginOffset`, fly direction.
+8. **Menu world** (a real 3D world behind menus; the dirt room is in).
+9. Cosmetics: fishing line / guardian beam / pickup particles to the hand, tutorial suppression, `HapticMusicPlayer`.

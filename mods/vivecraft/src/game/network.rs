@@ -12,7 +12,16 @@
 //! Single player's integrated server (and a world opened to the LAN) runs in the same program
 //! as the window: it is a Vivecraft server here, as Vivecraft's integrated server is. It answers
 //! the handshake, keeps each VR player's poses (`ServerVivePlayer`) and shoots their arrows,
-//! crossbow bolts and thrown items from the hand (`vivecraft_aim_projectile`).
+//! crossbow bolts, thrown items and tridents from the hand (`vivecraft_aim_projectile`,
+//! `vivecraft_aim_trident`).
+//!
+//! The host's own client has no connection in Starling (the world runs in the window's game),
+//! where Vivecraft's talks to its integrated server over a local channel. Its `vivecraft:data`
+//! packets go straight to the server's handler here (`LOCAL`), and the server's answers come
+//! back to the client's handler on the next tick, so single player gets what Vivecraft's does:
+//! the handshake and its chat lines (`vivecraft.messages.serverplugin`, the "VR: name" line and
+//! the `calibrateheight` prompt), CLIMBING (Climb Claws allowed), the host's poses on the server
+//! for its shots, and `AimFixHandler`'s aim for uses (movement.rs's `vivecraft_look`).
 use super::*;
 
 use horizon_protocol::packets::configuration::CustomPayload;
@@ -37,6 +46,35 @@ static LAST_USE_HAND: AtomicU8 = AtomicU8::new(0);
 static DRAW_ZERO_WAIT: AtomicI32 = AtomicI32::new(-1);
 static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Single player's loopback between the host's client and the integrated server (see the
+/// module's doc).
+#[derive(Default)]
+struct LocalServer {
+    /// The host's UUID and name (`ServerPlayer.getUUID`, `getDisplayName`), once in a world.
+    host: Option<(u128, String)>,
+    /// The level the handshake was made in: a new world or dimension sends VERSION again
+    /// (`handleLogin`, `handleRespawn` into another level).
+    level: Option<String>,
+    /// The server's `vivecraft:data` packets to the client, for the next tick.
+    replies: Vec<Vec<u8>>,
+    /// The server's chat lines to the host (`player.sendMessage`).
+    messages: Vec<String>,
+    /// CLIMBING: `serverPlayer.fallDistance = 0`.
+    reset_fall: bool,
+}
+
+static LOCAL: std::sync::Mutex<Option<LocalServer>> = std::sync::Mutex::new(None);
+
+fn local() -> std::sync::MutexGuard<'static, Option<LocalServer>> {
+    LOCAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The single player host's UUID while the loopback has one (the server's key for its
+/// `ServerVivePlayer`).
+fn local_host() -> Option<u128> {
+    local().as_ref().and_then(|l| l.host.as_ref().map(|h| h.0))
+}
+
 /// `NetworkHelper.serverAllowsClimbey`.
 pub(in crate::game) fn vivecraft_server_allows_climbey() -> bool {
     net::client().server_allows_climbey
@@ -55,6 +93,12 @@ pub(in crate::game) fn vivecraft_server_supports_direct_teleport() -> bool {
 /// `VRPlayer.isTeleportSupported()`: the server answered VERSION.
 pub(in crate::game) fn vivecraft_teleport_supported() -> bool {
     net::client().teleport_supported
+}
+
+/// `NetworkHelper.isVive(serverPlayer)` for the single player host on the integrated server
+/// (the loopback's record of it, in VR).
+pub(in crate::game) fn vivecraft_local_host_vive() -> bool {
+    local_host().is_some_and(|uuid| vive_players().get(&uuid).is_some_and(|p| p.is_vr))
 }
 
 /// `NetworkHelper.serverWantsData`.
@@ -112,9 +156,79 @@ fn view_vector(pitch: f32, yaw: f32) -> glam::DVec3 {
 }
 
 impl Game<'_> {
-    /// Sends one `vivecraft:data` packet to the server.
+    /// Sends one `vivecraft:data` packet to the server; in single player, to the integrated
+    /// server's handler directly (`LOCAL`).
     fn vivecraft_send(&self, command: P, data: &[u8]) {
+        if self.remote.is_none() {
+            let mut guard = local();
+            let Some(l) = guard.as_mut() else {
+                return;
+            };
+            let Some((uuid, name)) = l.host.clone() else {
+                return;
+            };
+            for action in server_handle(uuid, &name, &net::packet(command, data)) {
+                match action {
+                    ServerAction::Reply(packets) => l.replies.extend(packets),
+                    ServerAction::Message(text) => l.messages.push(text),
+                    ServerAction::ResetFall => l.reset_fall = true,
+                    // The host's move and pose are the client's own here.
+                    ServerAction::MoveTo(_) | ServerAction::Crawl => {}
+                }
+            }
+            return;
+        }
         self.send(payload(command, data));
+    }
+
+    /// Single player: the loopback's handshake on entering a world or another dimension
+    /// (`handleLogin`'s reset and `sendVersionInfo`), then the server's answers to the client's
+    /// handler (`ClientPacketListener.handleCustomPayload`) and its chat lines.
+    fn vivecraft_local_tick(&mut self) {
+        if self.player.is_none() || self.title.is_some() {
+            *local() = None;
+            return;
+        }
+        let level = self.dim.id().to_string();
+        let new_level = local().as_ref().is_none_or(|l| l.level.as_deref() != Some(level.as_str()));
+        if new_level {
+            let first = local().is_none();
+            let uuid = horizon_client::lan::playerdata::ints_uuid(self.acting_player_uuid());
+            let name = self.acting_player_name().to_owned();
+            *local() = Some(LocalServer {
+                host: Some((uuid, name)),
+                level: Some(level),
+                ..LocalServer::default()
+            });
+            {
+                let mut c = net::client();
+                c.reset_server_settings();
+                if first {
+                    // A new ClientPacketListener (`handleLogin`).
+                    c.displayed_chat_message = false;
+                    c.teleport_supported = false;
+                    c.teleported = false;
+                }
+            }
+            self.vivecraft_send_version_info();
+        }
+        let (replies, messages, reset_fall) = match local().as_mut() {
+            Some(l) => (
+                std::mem::take(&mut l.replies),
+                std::mem::take(&mut l.messages),
+                std::mem::take(&mut l.reset_fall),
+            ),
+            None => return,
+        };
+        for line in messages {
+            self.chat_line(horizon_client::text::Text::literal(line));
+        }
+        if reset_fall && let Some(p) = self.player.as_mut() {
+            p.fall_distance = 0.0;
+        }
+        for data in replies {
+            self.vivecraft_client_payload(&data);
+        }
     }
 
     /// `NetworkHelper.sendVersionInfo()`: registers the channel (`minecraft:register`) and sends
@@ -158,27 +272,28 @@ impl Game<'_> {
                     self.vivecraft_send_version_info();
                 }
             }
-            VC::CustomPayload(p) if p.channel == CHANNEL => {
-                let settings = mod_vivecraft::settings::shared().clone();
-                let said = net::client().handle(&p.data, &settings);
-                for message in said {
-                    let line = match message {
-                        ClientMessage::ServerPlugin(version) => {
-                            super::fnr_vivecraft_settings_page::lang_format(
-                                "vivecraft.messages.serverplugin",
-                                &[&version],
-                            )
-                        }
-                        ClientMessage::CalibrateHeight => {
-                            super::fnr_vivecraft_settings_page::lang(
-                                "vivecraft.messages.calibrateheight",
-                            )
-                        }
-                    };
-                    self.chat_line(horizon_client::text::Text::literal(line));
-                }
-            }
+            VC::CustomPayload(p) if p.channel == CHANNEL => self.vivecraft_client_payload(&p.data),
             _ => {}
+        }
+    }
+
+    /// The client's `vivecraft:data` branch of `ClientPacketListener.handleCustomPayload`.
+    fn vivecraft_client_payload(&mut self, data: &[u8]) {
+        let settings = mod_vivecraft::settings::shared().clone();
+        let said = net::client().handle(data, &settings);
+        for message in said {
+            let line = match message {
+                ClientMessage::ServerPlugin(version) => {
+                    super::fnr_vivecraft_settings_page::lang_format(
+                        "vivecraft.messages.serverplugin",
+                        &[&version],
+                    )
+                }
+                ClientMessage::CalibrateHeight => {
+                    super::fnr_vivecraft_settings_page::lang("vivecraft.messages.calibrateheight")
+                }
+            };
+            self.chat_line(horizon_client::text::Text::literal(line));
         }
     }
 
@@ -235,7 +350,12 @@ impl Game<'_> {
     /// `NetworkHelper.sendVRPlayerPositions`, `Minecraft.tick`'s teleport warning,
     /// `LocalPlayer.sendPosition`'s TELEPORT).
     pub(in crate::game) fn vivecraft_network_tick(&mut self) {
-        if self.remote.is_none() || self.player.is_none() {
+        if self.remote.is_none() {
+            self.vivecraft_local_tick();
+        } else {
+            *local() = None;
+        }
+        if self.player.is_none() {
             return;
         }
         // Minecraft.tick: `if (teleportWarningTimer >= 0 && --teleportWarningTimer == 0)`.
@@ -389,6 +509,61 @@ impl Game<'_> {
         }
     }
 
+    /// The integrated server's `ServerVivePlayer` of the player shooting now: the acting LAN
+    /// guest, or (`host_shot`: the projectile is the host's own) the single player host through
+    /// the loopback, whose `activeHand` is the hand acting (the ACTIVEHAND its client would have
+    /// sent before the use; seated: 0). None for a player not in VR's records.
+    fn vivecraft_shooter(
+        &self,
+        host_shot: bool,
+    ) -> Option<mod_vivecraft::network::server_vive_player::ServerVivePlayer> {
+        if let (Some(_), Some(uuid)) = (self.lan_acting, self.lan_acting_uuid) {
+            return vive_players().get(&uuid).cloned();
+        }
+        if !host_shot || self.lan_acting.is_some() || self.remote.is_some() {
+            return None;
+        }
+        let mut vive = vive_players().get(&local_host()?).cloned()?;
+        vive.active_hand = u8::from(matches!(self.hand, Hand::Off) && !vive.is_seated());
+        Some(vive)
+    }
+
+    /// The `vive_trident` mixin (after `TridentItem.releaseUsing` adds the thrown trident): on
+    /// the integrated server, a VR player's trident starts at the hand and flies along its aim
+    /// (`AbstractArrow`'s constructor patch: the controller plus its direction; `Projectile
+    /// .shootFromRotation`'s patch: the controller's direction, no draw, the shooter's motion
+    /// kept), as `vivecraft_aim_projectile` does the other shots.
+    pub(in crate::game) fn vivecraft_aim_trident(&mut self) {
+        let host_shot = self.lan_acting.is_none();
+        let Some(vive) = self.vivecraft_shooter(host_shot) else {
+            return;
+        };
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let feet = glam::DVec3::new(player.position.x, player.position.y, player.position.z);
+        let on_ground = player.ground.on_ground;
+        let look = view_vector(self.pitch, self.yaw);
+        let Some(shot) = vive.shot(ShotKind::Trident, feet, look) else {
+            return;
+        };
+        let m = self.known_player_movement();
+        let motion = glam::DVec3::new(m.x, if on_ground { 0.0 } else { m.y }, m.z);
+        let Some(trident) = self.tridents.last_mut() else {
+            return;
+        };
+        let v = glam::DVec3::new(trident.velocity.x, trident.velocity.y, trident.velocity.z);
+        let turned = rotation_arc(look, shot.direction) * (v - motion) * shot.speed + motion;
+        trident.velocity = horizon_core::geometry::Vec3::new(turned.x, turned.y, turned.z);
+        let at = horizon_core::geometry::Vec3::new(shot.position.x, shot.position.y, shot.position.z);
+        trident.position = at;
+        trident.previous = at;
+        // `Projectile.shoot`'s rotation along the new velocity.
+        let horizontal = (turned.x * turned.x + turned.z * turned.z).sqrt();
+        trident.yaw = turned.x.atan2(turned.z).to_degrees() as f32;
+        trident.pitch = turned.y.atan2(horizontal).to_degrees() as f32;
+    }
+
     /// The integrated server: `projectile`, shot by the acting player, from their hand when they
     /// are in VR (`AbstractArrow`'s and `ThrowableProjectile`'s constructors,
     /// `Projectile.shootFromRotation`, `CrossbowItem.shootProjectile`): it starts at the
@@ -400,10 +575,8 @@ impl Game<'_> {
         mut projectile: horizon_client::projectiles::Projectile,
     ) -> horizon_client::projectiles::Projectile {
         use horizon_client::projectiles::ProjectileKind as K;
-        let (Some(_), Some(uuid)) = (self.lan_acting, self.lan_acting_uuid) else {
-            return projectile;
-        };
-        let Some(vive) = vive_players().get(&uuid).cloned() else {
+        let host_shot = matches!(projectile.owner, Some(horizon_client::mobs::Who::Player));
+        let Some(vive) = self.vivecraft_shooter(host_shot) else {
             return projectile;
         };
         let Some(player) = self.player.as_ref() else {

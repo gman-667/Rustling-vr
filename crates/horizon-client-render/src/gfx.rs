@@ -1619,6 +1619,11 @@ pub struct Renderer {
     shadow_visible: Vec<resident::Visible>,
     /// The external shader pipeline world frames call (`external`); `None` draws vanilla's way.
     external: Option<Box<dyn external::ExternalPipeline>>,
+    /// The size `external` was last resized to: the window's, or (Starling VR) the headset
+    /// eyes' while they draw (`follow_external_size`).
+    external_size: Option<[u32; 2]>,
+    /// The window's size from the last `resize` (a scaled screenshot's `config` is not it).
+    external_window: Option<[u32; 2]>,
     translucent_draws: Vec<(u64, usize, [u32; 5], (u32, Option<u32>))>,
     origins: Vec<[f32; 4]>,
     /// `DrawIndexedIndirectArgs` words: index count, instance count, first
@@ -5664,6 +5669,8 @@ impl Renderer {
             phase2_runs: page_runs::PageRuns::default(),
             shadow_runs: page_runs::PageRuns::default(),
             external: None,
+            external_size: None,
+            external_window: None,
             block_entities: Default::default(),
             block_entity_section_revisions: Default::default(),
             block_entity_membership_revisions: Default::default(),
@@ -6095,8 +6102,27 @@ impl Renderer {
             self.offscreen = Some(Self::offscreen_target(&self.device, &self.config));
         }
         self.depth = Self::depth(&self.device, &self.config);
+        self.external_window = Some([width, height]);
         if let Some(pipeline) = &mut self.external {
             pipeline.resize([width, height]);
+            self.external_size = Some([width, height]);
+        }
+    }
+    /// Starling VR: the external pipeline at the eyes' size while they draw at theirs
+    /// (`xr_begin_eye_size`), and back at the window's after; resized only when that changes, so
+    /// it stays at the eyes' size through a stereo session. Flat frames (a scaled screenshot's
+    /// too) keep the window's size from `resize`, as before.
+    fn follow_external_size(&mut self) {
+        let config = [self.config.width, self.config.height];
+        let size = match self.xr_gui_size {
+            Some(_) => config,
+            None => self.external_window.unwrap_or(config),
+        };
+        if self.external_size != Some(size)
+            && let Some(pipeline) = &mut self.external
+        {
+            pipeline.resize(size);
+            self.external_size = Some(size);
         }
     }
     /// Whether frames that may take it draw cutouts without their fade (`solid_paths`).
@@ -7682,6 +7708,11 @@ impl Renderer {
     /// Sets the external shader pipeline world frames call (`external`), or none.
     pub fn set_external_pipeline(&mut self, pipeline: Option<Box<dyn external::ExternalPipeline>>) {
         self.external = pipeline;
+        // Guess: a pipeline is made at the window's size (it was never resized before its
+        // first frame); in a headset its first stereo frame resizes it to the eyes'.
+        self.external_size = self
+            .external_window
+            .or(Some([self.config.width, self.config.height]));
     }
     /// Makes the running shader pack, of either kind, forget what it kept from earlier frames:
     /// the next frame draws as a freshly loaded pack's first. Nothing to do without a pack.
@@ -8447,6 +8478,8 @@ impl Renderer {
                         .xr_view_marks
                         .blockers
                         .is_some_and(|b| b.near(at.to_array(), 0.02));
+                    // Each eye blends TAA with its own last frame, not the other eye's.
+                    self.world_post.set_view_slot(1 + index);
                     rendered = self.draw_frame(frame, None, self.output);
                     if rendered.is_err() {
                         break;
@@ -8457,6 +8490,7 @@ impl Renderer {
                 self.xr_panel = None;
                 self.xr_radial_panel = None;
                 self.xr_in_block = false;
+                self.world_post.set_view_slot(0);
                 self.xr_end_eye_size(kept);
                 rendered
             }
@@ -8676,6 +8710,9 @@ impl Renderer {
             && frame.menu_blur.is_none()
             && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
             && self.native.as_ref().is_none_or(|n| n.post.is_none())
+            // Starling VR: not in a headset's eye: its frames go to the window's present
+            // thread, not the headset, and its previous frame would be the other eye's.
+            && self.xr_eye.is_none()
             && (self.surface.is_none()
                 || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
         if !fg {
@@ -9123,6 +9160,9 @@ impl Renderer {
             frame,
             output: &output,
         };
+        if !frame.title {
+            self.follow_external_size();
+        }
         if let Some(pipeline) = self.external.as_mut().filter(|_| !frame.title) {
             pipeline.begin_frame(&state);
         }
@@ -10813,6 +10853,14 @@ impl Renderer {
                 .size()
                 .filter(|_| scaled.is_some())
                 .unwrap_or([self.config.width, self.config.height]);
+            // Starling VR: the pack's view and lens are the eye's, each eye with its own last frame.
+            native
+                .frame
+                .set_headset(self.xr_eye.map(|eye| pack_uniforms::PackEye {
+                    view: eye.view,
+                    projection: eye.projection,
+                    index: self.xr_eye_index,
+                }));
             native
                 .frame
                 .write(&self.queue, frame, size, output.display());
@@ -12526,6 +12574,11 @@ impl Renderer {
         {
             let size = self.world_post.size().unwrap_or([1, 1]);
             let history_reset = native.frame.take_history_reset();
+            // Starling VR: each eye's `history` is its own last frame.
+            post.select_eye(
+                &self.device,
+                if self.xr_eye.is_some() { self.xr_eye_index } else { 0 },
+            );
             post.run(
                 &self.device,
                 &mut encoder,
@@ -13014,6 +13067,8 @@ impl Renderer {
                 scope.drop_picture(0);
                 scope.drop_picture(1);
             }
+            self.world_post.forget_view(3);
+            self.world_post.forget_view(4);
             return Ok(());
         }
         let format = self.output.frame.overlay_format;
@@ -13054,6 +13109,7 @@ impl Renderer {
         for (hand, view) in views.iter().enumerate() {
             if view.is_none() {
                 scope.drop_picture(hand);
+                self.world_post.forget_view(3 + hand);
             }
         }
         // A screenshot is the eyes' to take.
@@ -13085,6 +13141,8 @@ impl Renderer {
             self.xr_panel = None;
             self.xr_radial_panel = None;
             self.xr_scope_pass = true;
+            // A TAA history of the spyglass's own (the eye loop picks the eyes' after).
+            self.world_post.set_view_slot(3 + hand);
             let drawn = self.draw_frame(frame, None, self.output);
             self.xr_scope_pass = false;
             self.offscreen = offscreen;

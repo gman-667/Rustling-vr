@@ -263,12 +263,33 @@ impl Game<'_> {
     /// The `look` mixin (`interaction_rotation`, the look the server hears and a placement
     /// acts with): the bow's aim while an arrow is notched, else the permanent look override.
     pub(in crate::game) fn vivecraft_look(&self) -> Option<(f32, f32)> {
-        self.vivecraft_bow_look()
+        self.vivecraft_aim_fix_look()
+            .or_else(|| self.vivecraft_bow_look())
             .or_else(|| self.vivecraft_permanent_look())
             .or_else(|| {
                 // Riding with no steering: the look stays as it was.
                 (self.vivecraft_in_world() && self.riding.is_some()).then_some((self.yaw, self.pitch))
             })
+    }
+
+    /// `AimFixHandler` on single player's integrated server (a Vivecraft server, network.rs's
+    /// loopback): while it handles a VR player's use, placement or dig (`UseItem`, `UseItemOn`,
+    /// `PlayerAction`), the player looks along controller 0's direction
+    /// (`getControllerDir(0)`: `xRot = asin(-y)`, `yRot = atan2(-x, z)`). In single player the
+    /// use acts in the window's game, which reads `interaction_rotation` for a placement's
+    /// facing; so that look is controller 0's there. Guess: the position and eye height it also
+    /// moves to the controller (0) are left: the game's pick is already the controller's ray.
+    fn vivecraft_aim_fix_look(&self) -> Option<(f32, f32)> {
+        if self.remote.is_some()
+            || !self.vivecraft_in_world()
+            || !super::fnr_vivecraft_network::vivecraft_local_host_vive()
+        {
+            return None;
+        }
+        let settings = mod_vivecraft::settings::shared().clone();
+        let (_, dir) = self.vivecraft_controller(&settings, 0)?;
+        let (yaw, pitch) = look_of(dir)?;
+        Some((near(self.yaw, yaw), pitch))
     }
 
     /// The `face` mixin (`pad_look`'s start): in a world on the headset the player faces
@@ -316,6 +337,7 @@ impl Game<'_> {
         let fallback = if buttons.ingame
             && !moving
             && !super::fnr_vivecraft_hands::vivecraft_interact_owns(1)
+            && !super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(1)
             && !self.vivecraft_teleport_enabled()
         {
             super::fnr_vivecraft_xr::vivecraft_trigger_pull()[button_hand(&settings, 1)]
@@ -536,7 +558,8 @@ impl Game<'_> {
         }
         // mcvr's buttons: [right, left].
         let overlay = mcvr::radial_quad().is_some()
-            || super::fnr_vivecraft_hands::vivecraft_interact_owns(0);
+            || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
+            || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0);
         let mut out = state;
         out.left = buttons.stick[0];
         out.right = [0.0, 0.0];

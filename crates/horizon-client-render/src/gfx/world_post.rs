@@ -15,12 +15,27 @@ const MIN_SCALE: f32 = 0.25;
 /// The TAA history format: 8 bits would band as frames accumulate.
 const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Starling VR: the views that keep a TAA history of their own (`Post::set_view_slot`): the
+/// window (0), each headset eye (1, 2) and each spyglass's view (3, 4).
+pub const VIEW_SLOTS: usize = 5;
+
 struct WorldTarget {
     size: [u32; 2],
+    /// Which build of the world's target this is: a history's bind groups read it.
+    generation: u64,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     group: wgpu::BindGroup,
     taa: Option<History>,
+}
+
+/// Starling VR: the TAA state of a view not drawn right now (`Post::set_view_slot`): its
+/// history and its own previous view-projection, jitter phase and uniform.
+struct ParkedTaa {
+    history: Option<History>,
+    frame: u32,
+    previous: Option<(DMat4, DVec3)>,
+    this_frame: TaaUniform,
 }
 
 /// TAA's two history textures at the output size (the world's, times the upscale), written
@@ -28,6 +43,8 @@ struct WorldTarget {
 /// copies `history[i]` to the screen.
 struct History {
     size: [u32; 2],
+    /// The `WorldTarget::generation` its resolve bind groups read.
+    generation: u64,
     history: [wgpu::TextureView; 2],
     resolve: [wgpu::BindGroup; 2],
     show: [wgpu::BindGroup; 2],
@@ -177,6 +194,12 @@ pub struct Post {
     taa_previous: Option<(DMat4, DVec3)>,
     taa_this_frame: TaaUniform,
     light_key: Option<(bool, [f32; 4], [f32; 4], [[f32; 4]; 2])>,
+    /// Starling VR: the view drawn now (`VIEW_SLOTS`) and the others' TAA state, so each
+    /// headset eye blends with its own last frame, not the other eye's.
+    view_slot: usize,
+    parked: [Option<ParkedTaa>; VIEW_SLOTS],
+    /// Builds of the world's target so far (`WorldTarget::generation`).
+    target_generation: u64,
 }
 
 impl Post {
@@ -365,6 +388,55 @@ impl Post {
             taa_previous: None,
             taa_this_frame: bytemuck::Zeroable::zeroed(),
             light_key: None,
+            view_slot: 0,
+            parked: Default::default(),
+            target_generation: 0,
+        }
+    }
+
+    /// Starling VR: frees a view's parked TAA state (a spyglass put down); its next frame
+    /// starts a new history.
+    pub fn forget_view(&mut self, slot: usize) {
+        if slot != self.view_slot
+            && let Some(parked) = self.parked.get_mut(slot)
+        {
+            *parked = None;
+        }
+    }
+
+    /// Starling VR: the view the next frames draw (`VIEW_SLOTS`: 0 the window, 1 and 2 the
+    /// headset's eyes, 3 and 4 the spyglasses'), each with a TAA history, previous
+    /// view-projection and jitter phase of its own; the window's stays as it was (0 by default,
+    /// so flat play never switches). Call it before `jitter`.
+    pub fn set_view_slot(&mut self, slot: usize) {
+        let slot = slot.min(VIEW_SLOTS - 1);
+        if slot == self.view_slot {
+            return;
+        }
+        let parked = ParkedTaa {
+            history: self.target.as_mut().and_then(|t| t.taa.take()),
+            frame: self.taa_frame,
+            previous: self.taa_previous.take(),
+            this_frame: self.taa_this_frame,
+        };
+        self.parked[self.view_slot] = Some(parked);
+        self.view_slot = slot;
+        match self.parked[slot].take() {
+            Some(p) => {
+                self.taa_frame = p.frame;
+                self.taa_previous = p.previous;
+                self.taa_this_frame = p.this_frame;
+                // A history made for an earlier world target reads textures since dropped:
+                // `prepare` makes a new one (and the frame starts its history over).
+                if let Some(target) = &mut self.target {
+                    target.taa = p.history.filter(|h| h.generation == target.generation);
+                }
+            }
+            None => {
+                self.taa_frame = 0;
+                self.taa_previous = None;
+                self.taa_this_frame = bytemuck::Zeroable::zeroed();
+            }
         }
     }
 
@@ -385,6 +457,10 @@ impl Post {
         });
         if self.light_key != key {
             self.taa_previous = None;
+            // Every view's history holds the old light (Starling VR: the other eye's too).
+            for parked in self.parked.iter_mut().flatten() {
+                parked.previous = None;
+            }
             self.light_key = key;
         }
     }
@@ -474,23 +550,42 @@ impl Post {
         loop {
             let (size, output) = self.sizes(window);
             let history_size = self.taa_on.then_some(output);
-            if self
-                .target
+            // Starling VR: a target of the right size keeps its textures when only this view's
+            // history is missing (`set_view_slot`), so the eyes don't rebuild it in turn.
+            let kept = self.target.take().filter(|t| t.size == size);
+            if kept
                 .as_ref()
-                .is_some_and(|t| t.size == size && t.taa.as_ref().map(|h| h.size) == history_size)
+                .is_some_and(|t| t.taa.as_ref().map(|h| h.size) == history_size)
             {
+                self.target = kept;
                 break;
             }
-            self.target = None;
             // Errors raised are fatal, so catch an out-of-memory one and scale down. A texture
             // that failed is invalid, so its view fails validation too: catch that as well.
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let target = self.build_target(device, size, history_size);
+            let fresh = kept.is_none();
+            let mut target = match kept {
+                Some(mut target) => {
+                    target.taa = None;
+                    target
+                }
+                None => {
+                    self.target_generation = self.target_generation.wrapping_add(1);
+                    self.build_target(device, size)
+                }
+            };
+            target.taa = history_size.and_then(|output| self.build_history(device, &target, output));
             let error = pollster::block_on(memory.pop()).or(pollster::block_on(validation.pop()));
             if error.is_none() {
                 // New textures: no history yet.
                 self.taa_this_frame.jitter[2] = 1.0;
+                if fresh {
+                    // The other views' histories read the old target's textures.
+                    for parked in self.parked.iter_mut().flatten() {
+                        parked.history = None;
+                    }
+                }
                 self.target = Some(target);
                 break;
             }
@@ -520,97 +615,82 @@ impl Post {
             .map(|t| (t.color.clone(), t.depth.clone()))
     }
 
-    /// The world's colour and depth targets at `size`, and TAA's history when `history_size`
-    /// is set.
-    fn build_target(
+    /// The world's colour and depth targets at `size`, without a TAA history
+    /// (`build_history`), of build `target_generation`.
+    fn build_target(&self, device: &wgpu::Device, size: [u32; 2]) -> WorldTarget {
+        // COPY_SRC: a native pack's material stage reads copies of them (`opaque_depth`,
+        // `opaque_color`).
+        let color = make_texture(device, "Scaled world", size, self.format, SAMPLED)
+            .create_view(&Default::default());
+        // TEXTURE_BINDING: occlusion culling and TAA read it.
+        let depth = make_texture(
+            device,
+            "Scaled world depth",
+            size,
+            wgpu::TextureFormat::Depth32Float,
+            SAMPLED | wgpu::TextureUsages::COPY_SRC,
+        )
+        .create_view(&Default::default());
+        let group = self.bind(device, &color);
+        WorldTarget {
+            size,
+            generation: self.target_generation,
+            color,
+            depth,
+            group,
+            taa: None,
+        }
+    }
+
+    /// TAA's history at `output` for `target` (whose colour and depth its resolve reads), or
+    /// none without TAA's resources.
+    fn build_history(
         &self,
         device: &wgpu::Device,
-        size: [u32; 2],
-        history_size: Option<[u32; 2]>,
-    ) -> WorldTarget {
-        {
-            let make_tex = |label, size: [u32; 2], format, usage| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
+        target: &WorldTarget,
+        output: [u32; 2],
+    ) -> Option<History> {
+        let res = self.taa_resources.as_ref()?;
+        let history = [0, 1].map(|_| {
+            make_texture(device, "TAA history", output, HISTORY_FORMAT, SAMPLED)
+                .create_view(&Default::default())
+        });
+        let resolve = [0, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Horizon TAA"),
+                layout: &res.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&target.color),
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-            };
-            // COPY_SRC: a native pack's material stage reads copies of them (`opaque_depth`,
-            // `opaque_color`).
-            let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC;
-            let color = make_tex("Scaled world", size, self.format, sampled)
-                .create_view(&Default::default());
-            // TEXTURE_BINDING: occlusion culling and TAA read it.
-            let depth = make_tex(
-                "Scaled world depth",
-                size,
-                wgpu::TextureFormat::Depth32Float,
-                sampled | wgpu::TextureUsages::COPY_SRC,
-            )
-            .create_view(&Default::default());
-            let group = self.bind(device, &color);
-            let taa = history_size.and_then(|output| {
-                let res = self.taa_resources.as_ref()?;
-                let history = [0, 1].map(|_| {
-                    make_tex("TAA history", output, HISTORY_FORMAT, sampled)
-                        .create_view(&Default::default())
-                });
-                let resolve = [0, 1].map(|i| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Horizon TAA"),
-                        layout: &res.layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&color),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(&history[1 - i]),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::TextureView(&depth),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: res.uniform.as_entire_binding(),
-                            },
-                        ],
-                    })
-                });
-                let show = [0, 1].map(|i| self.bind(device, &history[i]));
-                Some(History {
-                    size: output,
-                    history,
-                    resolve,
-                    show,
-                })
-            });
-            WorldTarget {
-                size,
-                color,
-                depth,
-                group,
-                taa,
-            }
-        }
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&history[1 - i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&target.depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: res.uniform.as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        let show = [0, 1].map(|i| self.bind(device, &history[i]));
+        Some(History {
+            size: output,
+            generation: target.generation,
+            history,
+            resolve,
+            show,
+        })
     }
 
     /// The Upscaling Sharpness setting, 0..=1: rebuilds the sharpen pipeline when it changed.
@@ -753,6 +833,35 @@ impl Post {
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// The world target's and TAA history's usage: drawn into and sampled, and copied from.
+const SAMPLED: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+    .union(wgpu::TextureUsages::TEXTURE_BINDING)
+    .union(wgpu::TextureUsages::COPY_SRC);
+
+/// A 2D texture of one level.
+fn make_texture(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
 }
 
 /// `fs_sharpen` at `sharpness` (its override), drawing onto `format`.

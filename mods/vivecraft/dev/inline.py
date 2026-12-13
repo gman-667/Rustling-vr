@@ -26,6 +26,7 @@ TOUCHED = [
     "crates/horizon-client/src/game/network/remote/use_item.rs",
     "crates/horizon-client/src/game/network/lan_actions/packets.rs",
     "crates/horizon-client/src/game/items/projectile_spawned.rs",
+    "crates/horizon-client/src/game/items/trident.rs",
 ]
 # The mixins of horizon-mod.toml, as the tool leaves them: after this line, this.
 AFTER = {
@@ -85,6 +86,10 @@ AFTER = {
     "vive_aim": ("crates/horizon-client/src/game/items/projectile_spawned.rs",
                  "    pub(super) fn spawn_projectile(&mut self, projectile: Projectile, stack: &ItemStack) -> u32 {\n",
                  "        let projectile = self.vivecraft_aim_projectile(projectile);\n"),
+    # AFTER_CALL on the push of the thrown trident (the next line follows it at once).
+    "vive_trident": ("crates/horizon-client/src/game/items/trident.rs",
+                     "        self.player_projectile_shot();\n",
+                     "        self.vivecraft_aim_trident();\n"),
 }
 
 
