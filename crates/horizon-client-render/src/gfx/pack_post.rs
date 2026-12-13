@@ -508,13 +508,57 @@ struct Mips {
     levels: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
+impl Mips {
+    /// The mip chain of `texture` (all its levels), each level drawn from the one above with
+    /// `layout`'s downsampling bind group and the `linear` sampler.
+    fn of(
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        layout: &wgpu::BindGroupLayout,
+        linear: &wgpu::Sampler,
+        label: &str,
+    ) -> Self {
+        let level = |l: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: l,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        Mips {
+            all: texture.create_view(&Default::default()),
+            levels: (1..texture.mip_level_count())
+                .map(|l| {
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&level(l - 1)),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(linear),
+                            },
+                        ],
+                    });
+                    (level(l), group)
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Starling VR: a headset eye's own sides of the buffers that are not cleared (what a pack
 /// keeps from frame to frame: its temporal anti-aliasing, its exposure), while the other eye's
 /// are in `Targets::color` (`PackPost::select_eye`).
 struct ParkedBuffers {
     /// The `PackPost::targets_generation` they were made for.
     generation: u64,
-    color: Vec<(usize, [wgpu::TextureView; 2])>,
+    /// Each buffer's two sides (their first level) and, for a buffer with mipmaps, both
+    /// sides' mip chains (`Targets::mips`).
+    color: Vec<(usize, [wgpu::TextureView; 2], Option<[Mips; 2]>)>,
     /// Their bits of `PackPost::main` at the end of that eye's last frame.
     main: u16,
 }
@@ -5043,9 +5087,12 @@ impl PackPost {
     /// Starling VR: `targets` holds headset eye `eye`'s sides (0 the left, or the window; 1
     /// the right) of the buffers that are not cleared, which carry the pack's frames over
     /// (Iris 1.11.7's `clear=false`): each eye then reads back what it wrote itself last frame,
-    /// not the other eye's picture. Cleared buffers, buffers with mipmaps and colortex0 (the
-    /// world, each frame) stay shared (Guess: the eyes draw in turn, so a cleared buffer holds
-    /// nothing from the other eye). The other eye's are made, blank, on its first frame: only
+    /// not the other eye's picture. Buffers with mipmaps are kept per eye too, with their mip
+    /// chains (a pack's previous-frame picture that its screen-space reflections read at a
+    /// rough surface's level: shared, the water showed the other eye's picture). Cleared
+    /// buffers and colortex0 (the world, each frame) stay shared (Guess: the eyes draw in
+    /// turn, so a cleared buffer holds nothing from the other eye). The other eye's are made,
+    /// blank, on its first frame: only
     /// these buffers take twice their memory. The bind groups read the buffers swapped in, so
     /// they are made again for each eye (CPU cost, a stereo frame only).
     fn select_eye(&mut self, device: &wgpu::Device, eye: usize) {
@@ -5058,7 +5105,7 @@ impl PackPost {
         };
         let kept: Vec<usize> = (1..BUFFERS)
             .filter(|&b| {
-                self.clears[b].is_none() && self.mipped & 1 << b == 0 && targets.color[b].is_some()
+                self.clears[b].is_none() && targets.color[b].is_some()
             })
             .collect();
         if kept.is_empty() {
@@ -5069,7 +5116,9 @@ impl PackPost {
         let generation = self.targets_generation;
         let restored = self.parked_buffers[eye]
             .take()
-            .filter(|p| p.generation == generation && p.color.iter().map(|c| c.0).eq(kept.iter().copied()));
+            .filter(|p| {
+                p.generation == generation && p.color.iter().map(|c| c.0).eq(kept.iter().copied())
+            });
         let fresh = restored.is_none();
         let (incoming, main) = match restored {
             Some(p) => (p.color, p.main),
@@ -5082,7 +5131,7 @@ impl PackPost {
                     mip_level_count: Some(1),
                     ..Default::default()
                 };
-                let made: Vec<(usize, [wgpu::TextureView; 2])> = kept
+                let made: Vec<(usize, [wgpu::TextureView; 2], Option<[Mips; 2]>)> = kept
                     .iter()
                     .filter_map(|&b| {
                         let sides = targets.color[b].as_ref()?;
@@ -5106,7 +5155,16 @@ impl PackPost {
                         } else {
                             a.clone()
                         };
-                        Some((b, [a, other].map(|t| t.create_view(&level0))))
+                        let pair = [a, other];
+                        // A buffer with mipmaps gets its own chains (`resize`'s).
+                        let mips = (targets.mips[b].is_some())
+                            .then(|| self.down.get(&self.formats[b]))
+                            .flatten()
+                            .map(|(_, layout)| {
+                                pair.each_ref()
+                                    .map(|t| Mips::of(device, t, layout, &self.linear, &label))
+                            });
+                        Some((b, pair.map(|t| t.create_view(&level0)), mips))
                     })
                     .collect();
                 let error =
@@ -5123,9 +5181,15 @@ impl PackPost {
             }
         };
         let Some(targets) = self.targets.as_mut() else { return };
-        let outgoing: Vec<(usize, [wgpu::TextureView; 2])> = incoming
+        let outgoing: Vec<(usize, [wgpu::TextureView; 2], Option<[Mips; 2]>)> = incoming
             .into_iter()
-            .filter_map(|(b, sides)| Some((b, targets.color[b].replace(sides)?)))
+            .filter_map(|(b, sides, mips)| {
+                let mips = match mips {
+                    Some(mips) => targets.mips[b].replace(mips),
+                    None => targets.mips[b].take(),
+                };
+                Some((b, targets.color[b].replace(sides)?, mips))
+            })
             .collect();
         self.parked_buffers[self.history_eye] = Some(ParkedBuffers {
             generation,
@@ -5258,35 +5322,9 @@ impl PackPost {
                     },
                 ];
                 if mipped && let Some((_, layout)) = self.down.get(&self.formats[i]) {
-                    mips[i] = Some(sides.each_ref().map(|t| {
-                        Mips {
-                            all: t.create_view(&Default::default()),
-                            levels: (1..levels)
-                                .map(|l| {
-                                    let group =
-                                        device.create_bind_group(&wgpu::BindGroupDescriptor {
-                                            label: Some(&label),
-                                            layout,
-                                            entries: &[
-                                                wgpu::BindGroupEntry {
-                                                    binding: 0,
-                                                    resource: wgpu::BindingResource::TextureView(
-                                                        &level(t, l - 1),
-                                                    ),
-                                                },
-                                                wgpu::BindGroupEntry {
-                                                    binding: 2,
-                                                    resource: wgpu::BindingResource::Sampler(
-                                                        &self.linear,
-                                                    ),
-                                                },
-                                            ],
-                                        });
-                                    (level(t, l), group)
-                                })
-                                .collect(),
-                        }
-                    }));
+                    mips[i] = Some(
+                        sides.each_ref().map(|t| Mips::of(device, t, layout, &self.linear, &label)),
+                    );
                 }
                 sides.map(|t| level(&t, 0))
             })

@@ -1,6 +1,10 @@
-//! The controllers in the headset: a simple model of each Touch controller and, from the hand
-//! that points, a laser to the window, drawn in stereo on a projection layer over the window
-//! (transparent everywhere else).
+//! The controllers in the headset: on the menus a wand-style model of each controller
+//! (`wand.rs`, its parts moving with the real one's inputs; the runtime's own Touch model only
+//! if the wand cannot be built) and, from the hand that points, a laser to the window, drawn in
+//! stereo on a projection layer over the window (transparent everywhere else). In a world with
+//! no screen open no controller is drawn: Vivecraft shows its arms and hands there, and the
+//! controller only where it shows its menu hand (`renderVRHands`' `menuhandright` /
+//! `menuHandleft`: the menu room, a screen open, the keyboard; the main hand on the hotbar).
 
 use openxr as xr;
 use wgpu::util::DeviceExt as _;
@@ -17,8 +21,12 @@ const FAR: f32 = 100.0;
 pub(crate) struct Scene {
     /// Each hand's aim pose, when tracked.
     pub hands: [Option<xr::Posef>; 2],
-    /// Each hand's grip pose, when tracked: the runtime's controller models sit on it.
+    /// Each hand's grip pose, when tracked: the controller models sit on it.
     pub grips: [Option<xr::Posef>; 2],
+    /// Each hand's inputs as they are, for the wand's moving parts.
+    pub pads: [crate::wand::PadInput; 2],
+    /// Each hand's controller is drawn (Vivecraft's menu hand); set by the frame's caller.
+    pub show: [bool; 2],
     /// The laser: from the pointing hand, this long (metres), lit when it is on the window.
     pub laser: Option<(usize, f32, bool)>,
 }
@@ -36,9 +44,11 @@ pub(crate) struct Hands {
     views: Vec<xr::View>,
     acquired: bool,
     /// The runtime's controller models (left, right), and the frames until the next try at
-    /// the ones missing (a controller asleep has none until it wakes).
+    /// the ones missing (a controller asleep has none until it wakes). Loaded only once the
+    /// wand has failed to build (`wand_failed`): they are its fallback.
     models: [Option<crate::models::Model>; 2],
     model_wait: u32,
+    wand_failed: bool,
 }
 
 #[repr(C)]
@@ -168,6 +178,7 @@ impl Hands {
             acquired: false,
             models: [None, None],
             model_wait: 0,
+            wand_failed: false,
         })
     }
 
@@ -190,7 +201,7 @@ impl Hands {
         {
             return Ok(false);
         }
-        if self.models.iter().any(Option::is_none) {
+        if self.wand_failed && self.models.iter().any(Option::is_none) {
             if self.model_wait == 0 {
                 let loaded = crate::models::load(session);
                 for (have, new) in self.models.iter_mut().zip(loaded) {
@@ -204,7 +215,11 @@ impl Hands {
                 self.model_wait -= 1;
             }
         }
-        let triangles = triangles(scene, &self.models);
+        let triangles = triangles(scene, &self.models, &mut self.wand_failed);
+        // Nothing to draw (in a world with no screen open): no layer this frame.
+        if triangles.is_empty() {
+            return Ok(false);
+        }
         for (eye, view) in self.eyes.iter_mut().zip(&views) {
             let index = eye.swapchain.acquire_image()?;
             eye.swapchain.wait_image(xr::Duration::INFINITE)?;
@@ -319,15 +334,37 @@ const BUTTONS: [f32; 4] = [0.5, 0.5, 0.55, 1.0];
 const LASER: [f32; 4] = [0.35, 0.35, 0.35, 0.35];
 const LASER_ON: [f32; 4] = [0.15, 0.45, 0.9, 0.9];
 
-/// The scene's triangles, in the LOCAL space: each controller a few boxes along its aim pose,
-/// and the laser a thin box from the pointing hand.
-fn triangles(scene: &Scene, models: &[Option<crate::models::Model>; 2]) -> Vec<(Vec3, [f32; 4])> {
+/// The scene's triangles, in the LOCAL space: each controller shown (`Scene::show`) as the wand
+/// on its grip pose (else the runtime's model, else a few boxes along its aim pose), and the
+/// laser a thin box from the pointing hand.
+fn triangles(
+    scene: &Scene,
+    models: &[Option<crate::models::Model>; 2],
+    wand_failed: &mut bool,
+) -> Vec<(Vec3, [f32; 4])> {
     let mut out = Vec::new();
     for hand in 0..2 {
-        // The runtime's model on the grip, lit from above and a little ahead.
-        if let (Some(model), Some(grip)) = (&models[hand], scene.grips[hand]) {
+        if !scene.show[hand] {
+            continue;
+        }
+        let wand = match scene.grips[hand] {
+            Some(_) if !*wand_failed => {
+                let corners = crate::wand::wand(&scene.pads[hand]);
+                if corners.is_empty() {
+                    log::warn!("Starling VR: the wand controller did not build; the runtime's models stand in");
+                    *wand_failed = true;
+                    None
+                } else {
+                    Some(corners)
+                }
+            }
+            _ => None,
+        };
+        // The wand (else the runtime's model) on the grip, lit from above and a little ahead.
+        let corners = wand.as_deref().or_else(|| models[hand].as_ref().map(|m| m.corners.as_slice()));
+        if let (Some(corners), Some(grip)) = (corners, scene.grips[hand]) {
             let light = Vec3 { x: 0.3, y: 0.9, z: 0.3 };
-            for (p, n, color) in &model.corners {
+            for (p, n, color) in corners {
                 let n = math::rotate(grip.orientation, *n);
                 let lit = 0.45 + 0.55 * (n.x * light.x + n.y * light.y + n.z * light.z).max(0.0);
                 out.push((

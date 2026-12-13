@@ -516,6 +516,16 @@ impl Controls {
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
         let [mut a, mut b, mut x, mut y, mut menu] = [a?, b?, x?, y?, menu?];
+        // The inputs as they are, for the controllers drawn on the menus (`wand.rs`).
+        self.scene.pads = [0, 1].map(|hand| crate::wand::PadInput {
+            trigger: trigger[hand],
+            squeeze: squeeze[hand],
+            stick: stick[hand],
+            stick_click: clicks[hand],
+            primary: if hand == 1 { a } else { x },
+            secondary: if hand == 1 { b } else { y },
+            menu: hand == 0 && menu,
+        });
         // Vivecraft's `GuiHandler.onScreenChanged(.., unpressKeys)` sets
         // `ignorePressesNextFrame`: an action only presses on a change (`isButtonChanged`), so a
         // button held as a screen opens or closes does nothing until it is let go and pressed

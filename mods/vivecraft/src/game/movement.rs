@@ -317,6 +317,17 @@ impl Game<'_> {
     ) -> horizon_client::sprint::Keys {
         let mut walk = WALK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *walk = None;
+        // `shiftKeyDown = (sneakTracker.sneakCounter > 0 || sneakTracker.sneakOverride ||
+        // keyShift.isDown()) && mc.screen == null`: the physical crouch (last tick's trackers,
+        // as Vivecraft's input reads them) sneaks whatever the sneak key's state, so walking
+        // crouched stays crouched. (body.rs also holds the key, for code reading the mapping.)
+        if super::fnr_vivecraft_body::vivecraft_tracker_sneak()
+            && self.screen == Screen::Playing
+            && !self.dialog_open()
+            && self.player.is_some()
+        {
+            keys.shift = true;
+        }
         let settings = mod_vivecraft::settings::shared().clone();
         // Seated play walks with the keys only (`!vrSettings.seated`).
         if settings.seated || !self.vivecraft_in_world() {

@@ -17,6 +17,7 @@ mod hands;
 mod input;
 mod math;
 mod models;
+mod wand;
 
 use std::ffi::{CStr, CString, c_void};
 use std::path::Path;
@@ -1109,9 +1110,15 @@ impl Run {
                     }
                 }
             }
+            // In the world the controllers show only where Vivecraft shows its menu hand
+            // (`LevelRenderer.renderLevel`'s `menuHandleft` / `menuhandright`): a screen open,
+            // or the mod's own (the keyboard; the main hand on the hotbar, `menu_hands`).
+            let mut scene = self.controls.scene;
+            let screen_open = !input::world_view();
+            let menu_hands = xr_bridge::view_options().menu_hands;
+            scene.show = [screen_open || menu_hands[0], screen_open || menu_hands[1]];
             if let Some(hands) = &mut self.hands
-                && let Err(err) =
-                    hands.record(&self.session, &self.local, time, device, encoder, &self.controls.scene)
+                && let Err(err) = hands.record(&self.session, &self.local, time, device, encoder, &scene)
             {
                 log::debug!("Starling VR: controllers: {err}");
             }
@@ -1309,15 +1316,12 @@ impl Run {
                 }
             }
         }
+        // The menus' window (title screens, the menu room): both controllers show, as
+        // Vivecraft's menu hands do in its menu room.
+        let mut scene = self.controls.scene;
+        scene.show = [true; 2];
         if let Some(hands) = &mut self.hands
-            && let Err(err) = hands.record(
-                &self.session,
-                &self.local,
-                time,
-                device,
-                encoder,
-                &self.controls.scene,
-            )
+            && let Err(err) = hands.record(&self.session, &self.local, time, device, encoder, &scene)
         {
             log::debug!("Starling VR: controllers: {err}");
         }

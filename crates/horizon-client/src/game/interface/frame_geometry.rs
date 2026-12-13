@@ -287,7 +287,11 @@ impl Game<'_> {
             if let Some(left) = xr_left
                 && self.xr_menu_hand(left)
             {
-                self.xr_menu_hand_box(to_world, &mut out);
+                // Starling VR: the headset draws its wand controller there instead of
+                // Vivecraft's box (the user asked for wands on the menus).
+                if !horizon_client_render::xr_bridge::active() {
+                    self.xr_menu_hand_box(to_world, &mut out);
+                }
                 continue;
             }
             let vr_swing = xr_hand::swing(attack);

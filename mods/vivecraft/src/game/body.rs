@@ -73,6 +73,19 @@ struct BodyState {
     start: Instant,
     /// Whether this file holds the sneak key (`sneakOverride`).
     holding_sneak: bool,
+    /// Temporary: the "Starling VR: sneak: ..." trace (remove once sneaking while walking is
+    /// confirmed).
+    sneak_trace: SneakTrace,
+}
+
+/// Temporary: what the sneak looked like last tick, and the changes since the last log line.
+#[derive(Default)]
+struct SneakTrace {
+    last: Option<(bool, bool, bool, bool, bool, bool)>,
+    changes: u32,
+    /// Ticks the sneak key this file held was found let go by someone else.
+    dropped: u32,
+    logged: Option<Instant>,
 }
 
 impl BodyState {
@@ -90,6 +103,7 @@ impl BodyState {
             last_frame: None,
             start: Instant::now(),
             holding_sneak: false,
+            sneak_trace: SneakTrace::default(),
         }
     }
 }
@@ -111,6 +125,16 @@ static CLIMB_STATE: Mutex<(ClimbState, bool)> = Mutex::new((
 /// tracker has the player jumping, as this tick's body trackers left them.
 pub(in crate::game) fn vivecraft_climb_state() -> (ClimbState, bool) {
     *CLIMB_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `sneakTracker.sneakCounter > 0 || sneakTracker.sneakOverride` (with no screen), as this
+/// tick's trackers left it: the `move` mixin (`vivecraft_movement_keys`) puts it in the next
+/// tick's sneak input as `VivecraftMovementInput.tick` does.
+static TRACKER_SNEAK: AtomicBool = AtomicBool::new(false);
+
+/// `VivecraftMovementInput.tick`'s `sneakCounter > 0 || sneakOverride` part of `shiftKeyDown`.
+pub(in crate::game) fn vivecraft_tracker_sneak() -> bool {
+    TRACKER_SNEAK.load(Ordering::Relaxed)
 }
 
 /// `keyClimbeyGrab`'s enabled state per Vivecraft controller (`ClimbTracker.idleTick`'s
@@ -991,7 +1015,13 @@ impl Game<'_> {
         let now = state.start.elapsed().as_millis() as i64;
 
         // Not in VR, or no world: nothing to track, and the sneak this file held lets go.
+        // Temporary trace: the sneak key this file held last tick, let go of by someone else
+        // since (a toggle's `sync_toggle` lets go of the key whoever holds it).
+        if state.holding_sneak && !self.keys.held_by(&KeyCode::ShiftLeft, Source::Mod) {
+            state.sneak_trace.dropped += 1;
+        }
         let Some(hmd) = poses.hmd.filter(|_| self.player.is_some()) else {
+            TRACKER_SNEAK.store(false, Ordering::Relaxed);
             self.vivecraft_hold_sneak(state, false);
             if std::mem::take(&mut state.no_gravity)
                 && let Some(p) = self.player.as_mut()
@@ -1239,8 +1269,16 @@ impl Game<'_> {
         // `VivecraftMovementInput.tick`: shiftKeyDown = (sneakCounter > 0 || sneakOverride ||
         // keyShift.isDown()) && screen == null. The sneak key is held as a mod holds it (the
         // keyboard's own sneak and a toggle are untouched), for the next tick's keys.
+        // The sneak goes straight into the next tick's input too (`vivecraft_movement_keys`),
+        // as Vivecraft's does: the held key alone could be let go of between ticks by
+        // Starling's toggle sync (`sync_toggle` drops a key whoever holds it), which made the
+        // player stand up for a tick now and then. The held key stays for the code that reads
+        // the sneak mapping itself (mounts, leads, boats, interactions).
         let want = (state.sneak.sneak_counter > 0 || state.sneak.sneak_override) && !screen_open;
+        TRACKER_SNEAK.store(want, Ordering::Relaxed);
         self.vivecraft_hold_sneak(state, want);
+        let pivot_y = f64::from(state.hist.hmd_pivot.latest().unwrap_or_default().y);
+        self.vivecraft_sneak_trace(state, pivot_y);
 
         // `LocalPlayer.moveRelative`, free move RUN_IN_PLACE (not while jumping with Jump
         // Boots): the input turns to where the arms pump (`runTracker.getYaw()`) and scales by
@@ -1252,6 +1290,51 @@ impl Game<'_> {
         {
             self.vivecraft_run_in_place(state.run.get_yaw() as f32, state.run.get_speed());
         }
+    }
+
+    /// Temporary: "Starling VR: sneak: ..." every 500 ms at most while the sneak changes (or the
+    /// held key was let go of by someone else): the tracker's sneak, the player's
+    /// `isShiftKeyDown`, its pose and eye height, on the ground, walking (the input), the crawl,
+    /// and the head's pivot height in the room.
+    fn vivecraft_sneak_trace(&mut self, state: &mut BodyState, pivot_y: f64) {
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        let walking = p.applied_input[0] != 0.0 || p.applied_input[1] != 0.0;
+        let now = (
+            state.sneak.sneak_override,
+            p.shift_key_down,
+            p.pose == horizon_client::pose::Pose::Crouching,
+            p.ground.on_ground,
+            walking,
+            state.crawl.crawling,
+        );
+        let t = &mut state.sneak_trace;
+        if t.last != Some(now) {
+            t.changes += 1;
+            t.last = Some(now);
+        }
+        if (t.changes == 0 && t.dropped == 0) || t.logged.is_some_and(|at| at.elapsed().as_millis() < 500) {
+            return;
+        }
+        log::info!(
+            "Starling VR: sneak: override {} counter {} shift_key_down {} crouching {} eye {:.2} on ground {} walking {} crawling {} pivot y {:.2} sneak key {} key let go {}x, {} changes",
+            now.0,
+            state.sneak.sneak_counter,
+            now.1,
+            now.2,
+            p.dimensions.eye_height,
+            now.3,
+            now.4,
+            now.5,
+            pivot_y,
+            self.keys.held(horizon_client::actions::Action::Sneak),
+            t.dropped,
+            t.changes,
+        );
+        t.changes = 0;
+        t.dropped = 0;
+        t.logged = Some(Instant::now());
     }
 
     /// Holds the sneak key for `sneakOverride`, or lets go of the hold this file made.
