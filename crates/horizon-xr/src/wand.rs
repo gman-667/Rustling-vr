@@ -21,6 +21,8 @@ pub(crate) struct PadInput {
     /// The thumbstick, y forward.
     pub stick: [f32; 2],
     pub stick_click: bool,
+    /// The thumb on the stick (`thumbstick/touch`).
+    pub stick_touch: bool,
     /// A (right) or X (left): the button under the pad (the wand's system button). Guess.
     pub primary: bool,
     /// B (right) or Y (left): the button over the pad (the wand's menu button). Guess.

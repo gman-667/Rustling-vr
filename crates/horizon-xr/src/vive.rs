@@ -1,15 +1,18 @@
 //! The real HTC Vive wand on the menus, from a copy of SteamVR's own render model the player puts
-//! on the headset themselves (`controllers/vive_controller/` in the Starling folder: the `.obj`,
-//! `.mtl` and `.png` files of `SteamVR\resources\rendermodels\vive_controller`). Valve's model is
-//! not ours to ship, so it is never in the repo or the APK; without it (or on any error reading
-//! it) the original wand of `wand.rs` is drawn instead.
+//! on the headset themselves (`controllers/vr_controller_vive_1_5/` or
+//! `controllers/vive_controller/` in the Starling folder: the files of
+//! `SteamVR\resources\rendermodels\vr_controller_vive_1_5`). Valve's model is not ours to ship,
+//! so it is never in the repo or the APK; without it (or on any error reading it) the original
+//! wand of `wand.rs` is drawn instead.
 //!
-//! Each component (`body`, `trigger`, `trackpad`, `trackpad_touch`, `lgrip`, `rgrip`, `button`,
-//! `sys_button`, `led`, `status`, ...) is its own OBJ in SteamVR's controller frame (metres, +y
-//! up, -z forward); they are posed on the grip pose and moved from the Quest controller's raw
-//! inputs as `wand.rs` moves its parts: the trigger turns about its hinge, the grips squeeze in,
-//! the touch dot sits where the stick points, the pad sinks on a stick click, the menu and
-//! system buttons press in. SteamVR's `vive_controller` is ambidextrous: both hands use it.
+//! The folder's JSON (`vr_controller_vive_1_5.json`) names each component's OBJ (`body`,
+//! `trigger`, `trackpad`, `trackpad_touch`, `lgrip`, `rgrip`, `button`, `sys_button`, `led`,
+//! `status`, ...; all in the controller's frame: metres, +y up, -z forward), its `motion` and
+//! its `visibility`; the whole-controller OBJ beside them is not one of them, so it is not drawn.
+//! The motions are driven from the Quest controller's raw inputs: the trigger turns about its
+//! hinge, the grips turn in, the trackpad and its touch dot follow the stick, the menu and system
+//! buttons press in. The model sits on the grip pose by SteamVR's `grip` component. SteamVR's
+//! Vive wand is ambidextrous: both hands use it.
 
 use std::path::{Path, PathBuf};
 
@@ -23,18 +26,72 @@ pub(crate) struct Image {
     pub levels: Vec<(u32, u32, Vec<u8>)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Static,
+/// The raw input a motion follows (its JSON `trigger_path` / `pressed_path` / `component_path`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Source {
     Trigger,
     Grip,
-    Trackpad,
-    Touch,
-    /// The menu button, over the pad.
-    Menu,
-    /// The system button, under the pad.
     System,
-    Hidden,
+    Menu,
+    None,
+}
+
+impl Source {
+    fn of(path: &str) -> Source {
+        match path {
+            "/input/trigger" | "/input/trigger/value" => Source::Trigger,
+            "/input/grip/click" | "/input/grip/value" => Source::Grip,
+            "/input/system/click" => Source::System,
+            "/input/application_menu/click" => Source::Menu,
+            _ => Source::None,
+        }
+    }
+
+    /// 0 to 1. The Quest's analogue grip drives the Vive's grip click smoothly (as `wand.rs`);
+    /// the system button is A/X or the left menu button, the menu button B/Y (Guess, as
+    /// `wand.rs`).
+    fn value(self, input: &PadInput) -> f32 {
+        let on = |b: bool| if b { 1.0 } else { 0.0 };
+        match self {
+            Source::Trigger => input.trigger.clamp(0.0, 1.0),
+            Source::Grip => input.squeeze.clamp(0.0, 1.0),
+            Source::System => on(input.primary || input.menu),
+            Source::Menu => on(input.secondary),
+            Source::None => 0.0,
+        }
+    }
+}
+
+/// A component's `motion`.
+#[derive(Clone, Debug)]
+enum Motion {
+    None,
+    /// `rotate`: about `axis` through `pivot`, `range` degrees from 0 to 1 of the input.
+    Rotate { source: Source, pivot: [f32; 3], axis: [f32; 3], range: [f32; 2] },
+    /// `translate`: along `axis`, `range` metres from 0 to 1 of the input.
+    Translate { source: Source, axis: [f32; 3], range: [f32; 2] },
+    /// `trackpad`: in the pad's frame (`center`, turned by `rotate_xyz`), tilted on a press
+    /// (`press_rotation_x` / `_y`, degrees from -1 to 1), shifted on a press (`press_translate`)
+    /// and, for the touch dot, to where the thumb is (`touch_translate_x` / `_y`, metres from
+    /// -1 to 1).
+    Trackpad {
+        center: [f32; 3],
+        axes: [[f32; 3]; 3],
+        press_rotation_x: [f32; 2],
+        press_rotation_y: [f32; 2],
+        press_translate: [f32; 3],
+        touch_x: Option<[f32; 2]>,
+        touch_y: Option<[f32; 2]>,
+    },
+}
+
+/// A component's `visibility`: by default, and while the pad is touched or pressed. (`scroll`
+/// never applies: there is no scroll-wheel binding here.)
+#[derive(Clone, Copy, Debug)]
+struct Visibility {
+    default: bool,
+    touch: Option<bool>,
+    press: Option<bool>,
 }
 
 struct Mesh {
@@ -43,21 +100,21 @@ struct Mesh {
 }
 
 struct Part {
-    kind: Kind,
+    motion: Motion,
+    visibility: Visibility,
+    is_touch: bool,
     meshes: Vec<Mesh>,
-    min: [f32; 3],
-    max: [f32; 3],
 }
 
 /// The model, ready to pose.
 pub(crate) struct Model {
     parts: Vec<Part>,
     pub textures: Vec<Image>,
-    /// SteamVR's `handgrip` in the model's frame: its origin and its rotation (columns: its axes).
+    /// SteamVR's `grip` in the model's frame: its origin and its axes.
     grip_origin: [f32; 3],
     grip_axes: [[f32; 3]; 3],
-    /// The trackpad's face: its centre on top, its normal, its radius.
-    pad: Option<([f32; 3], [f32; 3], f32)>,
+    /// The trackpad's frame (centre, axes) for the touch highlight when there is no touch mesh.
+    pad: Option<([f32; 3], [[f32; 3]; 3])>,
     /// The folder it was read from.
     pub folder: PathBuf,
 }
@@ -69,20 +126,25 @@ pub(crate) struct Posed {
     pub flat: Vec<crate::wand::Corner>,
 }
 
+/// The folders' names under `controllers/`: SteamVR's current Vive wand, then the older one.
+const NAMES: [&str; 2] = ["vr_controller_vive_1_5", "vive_controller"];
+
 /// Where the model is looked for, the first first: shared storage's Starling folder (where the
 /// player can `adb push` it), then the game folder in use and the app's own files.
 pub(crate) fn folders() -> Vec<PathBuf> {
-    const SUB: &str = "controllers/vive_controller";
-    let mut out = vec![PathBuf::from("/sdcard/Starling").join(SUB)];
+    let mut bases = vec![PathBuf::from("/sdcard/Starling")];
     for key in ["HORIZON_HOME", "HORIZON_PRIVATE"] {
         if let Some(dir) = std::env::var_os(key) {
-            let dir = PathBuf::from(dir).join(SUB);
-            if !out.contains(&dir) {
-                out.push(dir);
+            let dir = PathBuf::from(dir);
+            if !bases.contains(&dir) {
+                bases.push(dir);
             }
         }
     }
-    out
+    bases
+        .iter()
+        .flat_map(|base| NAMES.map(|name| base.join("controllers").join(name)))
+        .collect()
 }
 
 /// Loads the model from the first of [`folders`] that has one.
@@ -94,44 +156,134 @@ pub(crate) fn load() -> Result<Model, (PathBuf, String)> {
     load_from(folder).map_err(|err| (folder.clone(), err))
 }
 
-fn kind_of(name: &str) -> Kind {
-    match name {
-        "trigger" => Kind::Trigger,
-        "lgrip" | "rgrip" => Kind::Grip,
-        "trackpad" => Kind::Trackpad,
-        "trackpad_touch" => Kind::Touch,
-        "button" => Kind::Menu,
-        "sys_button" => Kind::System,
-        // Guess: SteamVR shows these two only for a scroll-wheel binding, the plain trackpad
-        // otherwise; drawn together they would fight the trackpad.
-        "scroll_wheel" | "trackpad_scroll_cut" => Kind::Hidden,
-        _ => Kind::Static,
+fn three(v: &serde_json::Value) -> Option<[f32; 3]> {
+    let a = v.as_array()?;
+    Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32])
+}
+
+fn two(v: &serde_json::Value) -> Option<[f32; 2]> {
+    let a = v.as_array()?;
+    Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32])
+}
+
+/// `rotate_xyz` (degrees) as axes (the columns of R = Rz Ry Rx). Guess: that order (only x is
+/// set where it matters here); right-handed, as the trigger's `[0, -17]` about +x swinging its
+/// foot back towards the handle shows.
+fn axes_of(rotate: [f32; 3]) -> [[f32; 3]; 3] {
+    let [rx, ry, rz] = rotate.map(f32::to_radians);
+    let axis = |v: [f32; 3]| rot_z(rot_y(rot_x(v, rx), ry), rz);
+    [axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0])]
+}
+
+fn rot_x(v: [f32; 3], a: f32) -> [f32; 3] {
+    let (s, c) = a.sin_cos();
+    [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]
+}
+
+fn rot_y(v: [f32; 3], a: f32) -> [f32; 3] {
+    let (s, c) = a.sin_cos();
+    [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
+}
+
+fn rot_z(v: [f32; 3], a: f32) -> [f32; 3] {
+    let (s, c) = a.sin_cos();
+    [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
+}
+
+/// `v` turned `angle` radians about the unit `axis` (Rodrigues).
+fn rot_about(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (s, c) = angle.sin_cos();
+    add(add(scale(v, c), scale(cross(axis, v), s)), scale(axis, dot(axis, v) * (1.0 - c)))
+}
+
+fn lerp(range: [f32; 2], t: f32) -> f32 {
+    range[0] + (range[1] - range[0]) * t
+}
+
+/// The folder's render model JSON: the first `.json` with a `components` object.
+fn model_json(folder: &Path) -> Result<serde_json::Value, String> {
+    let mut jsons: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+        .collect();
+    jsons.sort();
+    for path in jsons {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if json["components"].is_object() {
+            return Ok(json);
+        }
+    }
+    Err("no render model JSON (vr_controller_vive_1_5.json)".into())
+}
+
+fn motion_of(m: &serde_json::Value) -> Motion {
+    let source = ["trigger_path", "pressed_path", "component_path"]
+        .iter()
+        .find_map(|k| m[*k].as_str())
+        .map_or(Source::None, Source::of);
+    let range = two(&m["value_mapping"]).unwrap_or([0.0; 2]);
+    match m["type"].as_str() {
+        Some("rotate") => Motion::Rotate {
+            source,
+            pivot: three(&m["pivot"]).unwrap_or([0.0; 3]),
+            axis: normalize(three(&m["axis"]).unwrap_or([1.0, 0.0, 0.0])),
+            range: range.map(f32::to_radians),
+        },
+        Some("translate") => Motion::Translate {
+            source,
+            axis: normalize(three(&m["axis"]).unwrap_or([0.0, -1.0, 0.0])),
+            range,
+        },
+        Some("trackpad") => Motion::Trackpad {
+            center: three(&m["center"]).unwrap_or([0.0; 3]),
+            axes: axes_of(three(&m["rotate_xyz"]).unwrap_or([0.0; 3])),
+            press_rotation_x: two(&m["press_rotation_x"]).unwrap_or([0.0; 2]).map(f32::to_radians),
+            press_rotation_y: two(&m["press_rotation_y"]).unwrap_or([0.0; 2]).map(f32::to_radians),
+            press_translate: three(&m["press_translate"]).unwrap_or([0.0; 3]),
+            touch_x: two(&m["touch_translate_x"]),
+            touch_y: two(&m["touch_translate_y"]),
+        },
+        _ => Motion::None,
     }
 }
 
 fn load_from(folder: &Path) -> Result<Model, String> {
-    let mut objs: Vec<PathBuf> = std::fs::read_dir(folder)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("obj")))
-        .collect();
-    objs.sort();
+    let json = model_json(folder)?;
+    let components = json["components"].as_object().ok_or("no components")?;
+    let mut names: Vec<&String> = components.keys().collect();
+    names.sort();
     let mut textures: Vec<(String, Image)> = Vec::new();
     let mut parts = Vec::new();
-    for path in &objs {
-        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
-        let kind = kind_of(&name);
-        if kind == Kind::Hidden {
+    let mut pad = None;
+    for name in names {
+        let component = &components[name];
+        let Some(file) = component["filename"].as_str() else {
+            // Pose-only components (`tip`, `grip`, `base`, `openxr_*`): nothing to draw.
+            continue;
+        };
+        let vis = &component["visibility"];
+        let visibility = Visibility {
+            default: vis["default"].as_bool().unwrap_or(true),
+            touch: vis["touch"].as_bool(),
+            press: vis["press"].as_bool(),
+        };
+        // Never shown here (`status` by default; the scroll-wheel parts only in scroll mode).
+        if !visibility.default && visibility.touch != Some(true) && visibility.press != Some(true) {
             continue;
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let obj = parse_obj(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let motion = motion_of(&component["motion"]);
+        let path = folder.join(file);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
+        let obj = parse_obj(&text).map_err(|e| format!("{file}: {e}"))?;
         let mut meshes = Vec::new();
         for (material, corners) in obj.groups {
             if corners.is_empty() {
                 continue;
             }
-            let file = texture_for(folder, &obj.mtllibs, material.as_deref(), &name)?;
+            let file = texture_for(folder, &obj.mtllibs, material.as_deref(), &stem)?;
             let texture = match textures.iter().position(|(f, _)| *f == file) {
                 Some(i) => i,
                 None => {
@@ -148,23 +300,24 @@ fn load_from(folder: &Path) -> Result<Model, String> {
             meshes.push(Mesh { corners, texture });
         }
         if meshes.is_empty() {
-            // SteamVR's pose-only components (`tip`, `base`, `handgrip`) have no faces.
             continue;
         }
-        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for (p, _, _) in meshes.iter().flat_map(|m| &m.corners) {
-            for i in 0..3 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
+        if name == "trackpad"
+            && let Motion::Trackpad { center, axes, .. } = &motion
+        {
+            pad = Some((*center, *axes));
         }
-        parts.push(Part { kind, meshes, min, max });
+        parts.push(Part { motion, visibility, is_touch: name == "trackpad_touch", meshes });
     }
-    if !parts.iter().any(|p| p.kind == Kind::Static) {
+    if !components.contains_key("body") || parts.is_empty() {
         return Err("no body".into());
     }
-    let (grip_origin, grip_axes) = handgrip(folder);
-    let pad = parts.iter().find(|p| p.kind == Kind::Trackpad).map(pad_face);
+    // SteamVR's `grip` component: Guess, the pose its OpenXR runtime gives as the grip pose
+    // (`/input/grip/pose`), so the model sits in the hand as on a Vive. `handgrip` is the
+    // same turn 1.8 cm higher; `openxr_handmodel` is where a hand model goes.
+    let grip = &components.get("grip").unwrap_or(&serde_json::Value::Null)["component_local"];
+    let grip_origin = three(&grip["origin"]).unwrap_or([0.0, -0.015, 0.097]);
+    let grip_axes = axes_of(three(&grip["rotate_xyz"]).unwrap_or([5.037, 0.0, 0.0]));
     Ok(Model {
         parts,
         textures: textures.into_iter().map(|(_, i)| i).collect(),
@@ -176,7 +329,8 @@ fn load_from(folder: &Path) -> Result<Model, String> {
 }
 
 /// The texture file of a material: its `map_Kd` in the OBJ's `.mtl`, else `<component>.png`,
-/// else the folder's only colour texture (SteamVR's `onepointfive_texture.png`; not `*_spec`).
+/// else the folder's colour texture (SteamVR's `onepointfive_texture.png`; not `*_spec` nor the
+/// thumbnail).
 fn texture_for(folder: &Path, mtllibs: &[String], material: Option<&str>, name: &str) -> Result<String, String> {
     for lib in mtllibs {
         let Ok(text) = std::fs::read_to_string(folder.join(lib)) else { continue };
@@ -204,83 +358,15 @@ fn texture_for(folder: &Path, mtllibs: &[String], material: Option<&str>, name: 
     let mut pngs: Vec<String> = std::fs::read_dir(folder)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|f| f.to_ascii_lowercase().ends_with(".png") && !f.to_ascii_lowercase().contains("spec"))
+        .filter(|f| {
+            let f = f.to_ascii_lowercase();
+            f.ends_with(".png") && !f.contains("spec") && !f.contains("thumbnail")
+        })
         .collect();
     pngs.sort();
     pngs.into_iter().next().ok_or_else(|| format!("{name}: no texture"))
 }
 
-/// SteamVR's `handgrip` component (`component_local`'s `origin` and `rotate_xyz`, degrees) from
-/// the folder's JSON, else Guess: what the Vive wand's `vive_controller.json` is remembered to
-/// give it, 15 degrees about x at (0, -0.015, 0.097). Guess too: OpenXR's grip pose (the Quest's
-/// here) is SteamVR's `handgrip`, so the model sits in the hand as on a Vive.
-fn handgrip(folder: &Path) -> ([f32; 3], [[f32; 3]; 3]) {
-    let mut origin = [0.0, -0.015, 0.097];
-    let mut rotate = [15.0f32, 0.0, 0.0];
-    let jsons = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")));
-    'files: for path in jsons {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        let local = &json["components"]["handgrip"]["component_local"];
-        let three = |v: &serde_json::Value| -> Option<[f32; 3]> {
-            let a = v.as_array()?;
-            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32])
-        };
-        if let Some(o) = three(&local["origin"]) {
-            origin = o;
-            rotate = three(&local["rotate_xyz"]).unwrap_or([0.0; 3]);
-            log::info!("Starling VR: Vive controller grip from {}", path.display());
-            break 'files;
-        }
-    }
-    let [rx, ry, rz] = rotate.map(f32::to_radians);
-    // Guess: x, then y, then z (R = Rz Ry Rx); only x is expected to be set.
-    let rot_x = |v: [f32; 3]| {
-        let (s, c) = rx.sin_cos();
-        [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]
-    };
-    let rot_y = |v: [f32; 3]| {
-        let (s, c) = ry.sin_cos();
-        [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
-    };
-    let rot_z = |v: [f32; 3]| {
-        let (s, c) = rz.sin_cos();
-        [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
-    };
-    let axis = |v: [f32; 3]| rot_z(rot_y(rot_x(v)));
-    (origin, [axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0])])
-}
-
-/// The trackpad's top centre, its up normal (the mean of its upward faces' normals) and radius.
-fn pad_face(part: &Part) -> ([f32; 3], [f32; 3], f32) {
-    let mut n = [0.0f32; 3];
-    for (_, nn, _) in part.meshes.iter().flat_map(|m| &m.corners) {
-        if nn[1] > 0.3 {
-            n = add(n, *nn);
-        }
-    }
-    let up = if dot(n, n) > 1e-6 { normalize(n) } else { [0.0, 1.0, 0.0] };
-    let centre = scale(add(part.min, part.max), 0.5);
-    let top = part
-        .meshes
-        .iter()
-        .flat_map(|m| &m.corners)
-        .map(|(p, _, _)| dot(sub(*p, centre), up))
-        .fold(f32::MIN, f32::max);
-    let radius = ((part.max[0] - part.min[0]) * 0.5).max(0.001);
-    (add(centre, scale(up, top)), up, radius)
-}
-
-/// The trigger's full swing, radians. Guess (about the Vive trigger's travel).
-const TRIGGER_SWING: f32 = 15.0 * std::f32::consts::PI / 180.0;
-/// How far the grips squeeze in, metres. Guess.
-const GRIP_IN: f32 = 0.0015;
-/// How far the pad and the buttons sink when pressed, metres. Guess.
-const PRESS: f32 = 0.001;
 /// What the touch highlight lights in (linear), when there is no `trackpad_touch` mesh.
 const LIT: [f32; 3] = [0.2, 0.5, 1.0];
 
@@ -289,79 +375,104 @@ impl Model {
     pub(crate) fn pose(&self, input: &PadInput) -> Posed {
         let mut batches: Vec<Vec<TexCorner>> = (0..self.textures.len()).map(|_| Vec::new()).collect();
         let mut flat = Vec::new();
-        let (pad_centre, up, pad_r) = self.pad.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0], 0.02));
-        let pressed = if input.stick_click { scale(up, -PRESS) } else { [0.0; 3] };
         let [sx, sy] = input.stick;
         let tilt = (sx * sx + sy * sy).sqrt();
-        let touched = tilt > 0.08 || input.stick_click;
-        // The pad's own axes: right (the model's x, flattened onto the pad), forward (stick y).
-        let right = normalize(sub([1.0, 0.0, 0.0], scale(up, up[0])));
-        let forward = cross(up, right);
+        // The stick within the unit circle, as a trackpad's position.
         let k = if tilt > 1.0 { 1.0 / tilt } else { 1.0 };
-        let touch_at = |reach: f32| add(add(pad_centre, scale(right, sx * k * reach)), scale(forward, sy * k * reach));
-        let has_touch = self.parts.iter().any(|p| p.kind == Kind::Touch);
+        let (px, py) = (sx * k, sy * k);
+        let pressed = input.stick_click;
+        // Guess: a thumb on the stick (or the stick pushed, if the runtime reports no touch).
+        let touched = input.stick_touch || tilt > 0.08 || pressed;
+        let has_touch = self.parts.iter().any(|p| p.is_touch);
         for part in &self.parts {
-            // The part's motion: a turn about x through `pivot`, then a shift.
-            let (mut angle, mut pivot, mut shift) = (0.0f32, [0.0; 3], [0.0; 3]);
-            match part.kind {
-                Kind::Static | Kind::Hidden => {}
-                Kind::Trigger => {
-                    // Guess: the hinge is the trigger's top front edge (its highest y, its
-                    // frontmost -z); a pull swings its foot back (+z) towards the handle.
-                    pivot = [0.0, part.max[1], part.min[2]];
-                    angle = -TRIGGER_SWING * input.trigger.clamp(0.0, 1.0);
-                }
-                Kind::Grip => {
-                    let centre_x = (part.min[0] + part.max[0]) * 0.5;
-                    shift = [-centre_x.signum() * GRIP_IN * input.squeeze.clamp(0.0, 1.0), 0.0, 0.0];
-                }
-                Kind::Trackpad => shift = pressed,
-                Kind::Touch => {
-                    if !touched {
-                        continue;
-                    }
-                    let centre = scale(add(part.min, part.max), 0.5);
-                    let half = (part.max[0] - part.min[0]) * 0.5;
-                    let target = touch_at((pad_r - half).max(0.0));
-                    let mut d = sub(target, centre);
-                    // Only along the pad: the dot keeps its own height over it.
-                    d = sub(d, scale(up, dot(d, up)));
-                    shift = add(d, pressed);
-                }
-                Kind::Menu => {
-                    if input.secondary {
-                        shift = scale(up, -PRESS);
-                    }
-                }
-                Kind::System => {
-                    if input.primary || input.menu {
-                        shift = scale(up, -PRESS);
-                    }
-                }
+            let v = part.visibility;
+            let shown = if pressed && v.press.is_some() {
+                v.press == Some(true)
+            } else if touched && v.touch.is_some() {
+                v.touch == Some(true)
+            } else {
+                v.default
+            };
+            if !shown {
+                continue;
             }
-            let (s, c) = angle.sin_cos();
-            let turn = |v: [f32; 3]| [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]];
+            // The part's motion, as a map of points and one of directions.
+            let moved: Box<dyn Fn([f32; 3], bool) -> [f32; 3]> = match part.motion.clone() {
+                Motion::None => Box::new(|p, _| p),
+                Motion::Rotate { source, pivot, axis, range } => {
+                    let angle = lerp(range, source.value(input));
+                    Box::new(move |p, dir| {
+                        if dir {
+                            rot_about(p, axis, angle)
+                        } else {
+                            add(rot_about(sub(p, pivot), axis, angle), pivot)
+                        }
+                    })
+                }
+                Motion::Translate { source, axis, range } => {
+                    let shift = scale(axis, lerp(range, source.value(input)));
+                    Box::new(move |p, dir| if dir { p } else { add(p, shift) })
+                }
+                Motion::Trackpad { center, axes, press_rotation_x, press_rotation_y, press_translate, touch_x, touch_y } => {
+                    // In the pad's frame (x right, y up off the pad, z back): the dot moves to
+                    // where the thumb is (`touch_translate_x` along x, `_y` along z); a press
+                    // sinks it and tips the pad towards the side pressed. Guess:
+                    // `press_rotation_x` turns about the pad's x by the thumb's y and
+                    // `press_rotation_y` about its z by the thumb's x (as the signs, the side
+                    // pressed going down, suggest); the touch and press shifts are in the
+                    // frame turned by `rotate_xyz`.
+                    let touch = match (touch_x, touch_y) {
+                        (Some(tx), Some(ty)) => [lerp(tx, (px + 1.0) * 0.5), 0.0, lerp(ty, (py + 1.0) * 0.5)],
+                        _ => [0.0; 3],
+                    };
+                    let (ax, az, shift) = if pressed {
+                        (
+                            lerp(press_rotation_x, (py + 1.0) * 0.5),
+                            lerp(press_rotation_y, (px + 1.0) * 0.5),
+                            press_translate,
+                        )
+                    } else {
+                        (0.0, 0.0, [0.0; 3])
+                    };
+                    let [x, y, z] = axes;
+                    Box::new(move |p, dir| {
+                        let local = |d: [f32; 3]| [dot(d, x), dot(d, y), dot(d, z)];
+                        let world = |l: [f32; 3]| add(add(scale(x, l[0]), scale(y, l[1])), scale(z, l[2]));
+                        if dir {
+                            return world(rot_x(rot_z(local(p), az), ax));
+                        }
+                        let q = add(local(sub(p, center)), touch);
+                        let q = add(rot_x(rot_z(q, az), ax), shift);
+                        add(center, world(q))
+                    })
+                }
+            };
             for mesh in &part.meshes {
                 let out = &mut batches[mesh.texture];
                 out.reserve(mesh.corners.len());
                 for (p, n, uv) in &mesh.corners {
-                    let p = add(add(turn(sub(*p, pivot)), pivot), shift);
-                    out.push((self.to_grip(p), self.dir_to_grip(turn(*n)), *uv));
+                    out.push((self.to_grip(moved(*p, false)), self.dir_to_grip(moved(*n, true)), *uv));
                 }
             }
         }
-        if !has_touch && touched && self.pad.is_some() {
-            // A highlight disc where the stick points, just over the pad.
-            let centre = add(add(touch_at(pad_r * 0.75), pressed), scale(up, 0.0004));
-            let r = pad_r * 0.22;
-            let n = self.dir_to_grip(up);
+        if !has_touch
+            && touched
+            && let Some((centre, [x, y, z])) = self.pad
+        {
+            // A highlight disc where the thumb is, just over the pad's top. Guess: its sizes.
+            let r = 0.004;
+            let reach = 0.016;
+            let sink = if pressed { -0.001 } else { 0.0 };
+            let at = |lx: f32, lz: f32| add(add(centre, add(scale(x, lx), scale(z, lz))), scale(y, 0.0055 + sink));
+            let (cx, cz) = (px * reach, -py * reach);
+            let n = self.dir_to_grip(y);
             const SEGMENTS: usize = 16;
             for i in 0..SEGMENTS {
-                let at = |i: usize| {
+                let rim = |i: usize| {
                     let (s, c) = (i as f32 / SEGMENTS as f32 * std::f32::consts::TAU).sin_cos();
-                    add(centre, add(scale(right, c * r), scale(forward, s * r)))
+                    at(cx + c * r, cz + s * r)
                 };
-                for p in [centre, at(i + 1), at(i)] {
+                for p in [at(cx, cz), rim(i), rim(i + 1)] {
                     flat.push((vec(self.to_grip(p)), vec(n), LIT));
                 }
             }
@@ -388,8 +499,8 @@ struct Obj {
 
 /// Reads `v`, `vt`, `vn`, `f` (quads and polygons fanned into triangles; 1-based or negative
 /// indices; `v`, `v/vt`, `v//vn`, `v/vt/vn`), `usemtl` and `mtllib`. A face with no normals
-/// gets its own; `vt` is flipped to a top-left origin. Guess: SteamVR's OBJs have OBJ's usual
-/// bottom-left texture origin.
+/// gets its own; `vt` is flipped to a top-left origin (checked: SteamVR's `led.obj` lands on
+/// the texture's green LED only flipped).
 fn parse_obj(text: &str) -> Result<Obj, String> {
     let (mut v, mut vt, mut vn) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<[f32; 3]>::new());
     let mut obj = Obj { mtllibs: Vec::new(), groups: vec![(None, Vec::new())] };

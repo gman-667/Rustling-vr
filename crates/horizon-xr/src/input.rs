@@ -239,6 +239,8 @@ pub(crate) struct Controls {
     squeeze: xr::Action<f32>,
     stick: xr::Action<xr::Vector2f>,
     stick_click: xr::Action<bool>,
+    /// The thumb on the stick: SteamVR's wand shows its trackpad touch dot (`vive.rs`).
+    stick_touch: xr::Action<bool>,
     a: xr::Action<bool>,
     b: xr::Action<bool>,
     x: xr::Action<bool>,
@@ -317,6 +319,7 @@ impl Controls {
         let squeeze = set.create_action::<f32>("squeeze", "Grip", &hands)?;
         let stick = set.create_action::<xr::Vector2f>("thumbstick", "Thumbstick", &hands)?;
         let stick_click = set.create_action::<bool>("thumbstick_click", "Thumbstick click", &hands)?;
+        let stick_touch = set.create_action::<bool>("thumbstick_touch", "Thumbstick touch", &hands)?;
         let a = set.create_action::<bool>("a", "A", &[])?;
         let b = set.create_action::<bool>("b", "B", &[])?;
         let x = set.create_action::<bool>("x", "X", &[])?;
@@ -333,6 +336,7 @@ impl Controls {
             bindings.push(xr::Binding::new(&squeeze, at("squeeze/value")?));
             bindings.push(xr::Binding::new(&stick, at("thumbstick")?));
             bindings.push(xr::Binding::new(&stick_click, at("thumbstick/click")?));
+            bindings.push(xr::Binding::new(&stick_touch, at("thumbstick/touch")?));
             bindings.push(xr::Binding::new(
                 &haptic,
                 path(&format!("/user/hand/{side}/output/haptic"))?,
@@ -365,6 +369,7 @@ impl Controls {
             squeeze,
             stick,
             stick_click,
+            stick_touch,
             a,
             b,
             x,
@@ -516,8 +521,13 @@ impl Controls {
         let [a, b, x, y, menu] = [&self.a, &self.b, &self.x, &self.y, &self.menu]
             .map(|action| bool_of(action, xr::Path::NULL));
         let [mut a, mut b, mut x, mut y, mut menu] = [a?, b?, x?, y?, menu?];
+        let touches = [
+            bool_of(&self.stick_touch, left).unwrap_or(false),
+            bool_of(&self.stick_touch, right).unwrap_or(false),
+        ];
         // The inputs as they are, for the controllers drawn on the menus (`wand.rs`).
         self.scene.pads = [0, 1].map(|hand| crate::wand::PadInput {
+            stick_touch: touches[hand],
             trigger: trigger[hand],
             squeeze: squeeze[hand],
             stick: stick[hand],

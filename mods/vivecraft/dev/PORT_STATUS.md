@@ -31,13 +31,13 @@ grips, trackpad and buttons moving with the Quest controller. Valve's model is n
 licensing reasons: copy it from your own SteamVR install. Without it the built-in original wand (`wand.rs`) is drawn, and
 the log says `Starling VR: no Vive controller model at <path>, drawing the built-in wand`.
 
-1. On the PC, find `Steam\steamapps\common\SteamVR\resources\rendermodels\vive_controller` (the `.obj`, `.mtl`, `.png`
-   and `.json` files in it; nothing else is needed).
+1. On the PC, find `C:\Program Files (x86)\Steam\steamapps\common\SteamVR\resources\rendermodels\vr_controller_vive_1_5`
+   (the `.obj`, `.mtl`, `.png` and `.json` files in it are what is read; the older `vive_controller` folder is accepted too).
 2. Push the folder to the Quest's Starling folder:
-   `adb push "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\resources\rendermodels\vive_controller" /sdcard/Starling/controllers/vive_controller`
-   (if `adb push` nests it as `.../vive_controller/vive_controller`, move the files up one level; `body.obj` must be at
-   `/sdcard/Starling/controllers/vive_controller/body.obj`). Also looked for under the game folder in use and the app's own
-   files (`controllers/vive_controller`).
+   `adb push "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\resources\rendermodels\vr_controller_vive_1_5" /sdcard/Starling/controllers/vr_controller_vive_1_5`
+   (if `adb push` nests it as `.../vr_controller_vive_1_5/vr_controller_vive_1_5`, move the files up one level; `body.obj`
+   must be at `/sdcard/Starling/controllers/vr_controller_vive_1_5/body.obj`). Also looked for under the game folder in use
+   and the app's own files (`controllers/vr_controller_vive_1_5` or `controllers/vive_controller`).
 3. Restart Starling. The log says `Starling VR: Vive controller model from <path>` when it is drawn.
 
 ---
