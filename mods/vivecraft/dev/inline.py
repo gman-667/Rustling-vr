@@ -86,6 +86,11 @@ AFTER = {
     "vive_aim": ("crates/horizon-client/src/game/items/projectile_spawned.rs",
                  "    pub(super) fn spawn_projectile(&mut self, projectile: Projectile, stack: &ItemStack) -> u32 {\n",
                  "        let projectile = self.vivecraft_aim_projectile(projectile);\n"),
+    # MODIFY_VARIABLE on the game's roomscale offset (declared only for the Quest's VR build).
+    "room": ("crates/horizon-client/src/game/network/remote/mod.rs",
+             "            .filter(|[x, z]| x * x + z * z > 1e-6 && !self.keys.held(Action::Sneak));\n",
+             "        #[cfg(all(target_os = \"android\", feature = \"xr\"))]\n"
+             "        let room = self.vivecraft_game_room_move(room);\n"),
     # AFTER_CALL on the push of the thrown trident (the next line follows it at once).
     "vive_trident": ("crates/horizon-client/src/game/items/trident.rs",
                      "        self.player_projectile_shot();\n",

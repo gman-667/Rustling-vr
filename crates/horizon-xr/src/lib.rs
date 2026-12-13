@@ -1416,22 +1416,14 @@ impl Run {
 /// the runtime's recommended size, times `sqrt(renderScaleFactor)` each way: the factor counts
 /// pixels), at most the runtime's `max`.
 ///
-/// Guess: the size `renderScaleFactor` 1 stands for is the larger of the recommended one and the
-/// headset's own panel per eye, so the default draws every panel pixel. Meta's runtime
-/// recommends less than the panel (Guess: about 1680x1760 on a Quest 3, whose panels are 2064x2208
-/// each); SteamVR's recommended size, which Vivecraft reads, is about the panel's at 100%. The
-/// panel is read off the game's Android window, which on a Quest is both panels side by side
-/// (4128x2208 on a Quest 3, 3664x1920 on a Quest 2): half its width, its height, when it is wider
-/// than tall.
+/// `renderScaleFactor` 1 is the runtime's recommended size (Meta Quest 3: 1680x1760 per eye, its
+/// log says), as Vivecraft's `VRRenderer.setupRenderConfiguration` takes SteamVR's.
 fn eye_size(recommended: [u32; 2], max: [u32; 2], window: [u32; 2], render_scale: f32) -> [u32; 2] {
-    let panel = if window[0] > window[1] {
-        [window[0] / 2, window[1]]
-    } else {
-        [0, 0]
-    };
+    // Vivecraft's base: the runtime's recommended size (a Quest 3: 1680x1760), not the panel's.
+    let _ = window;
     let factor = render_scale.max(0.01).sqrt();
     std::array::from_fn(|i| {
-        let base = recommended[i].max(panel[i]).max(1) as f32;
+        let base = recommended[i].max(1) as f32;
         let limit = if max[i] > 0 { max[i] } else { u32::MAX };
         ((base * factor).ceil() as u32).clamp(16, limit.max(16))
     })

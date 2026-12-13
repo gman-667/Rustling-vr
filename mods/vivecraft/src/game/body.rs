@@ -270,25 +270,225 @@ impl BodyWorld<'_, '_> {
 
     /// `CollisionContext.of(player)`: the player's feet, sneak and main hand.
     fn collision_context(&self) -> CollisionContext<'_> {
-        let g = &*self.game;
-        let main_hand = g.inventory.get(g.selected).and_then(Option::as_ref);
-        let (y, descending) = g
+        player_collision_context(self.game)
+    }
+}
+
+/// `CollisionContext.of(player)`: the player's feet, sneak and main hand.
+fn player_collision_context<'a>(g: &'a Game<'_>) -> CollisionContext<'a> {
+    let main_hand = g.inventory.get(g.selected).and_then(Option::as_ref);
+    let (y, descending) = g
+        .player
+        .as_ref()
+        .map_or((0.0, false), |p| (p.position.y, p.shift_key_down));
+    CollisionContext::for_entity(
+        CollisionEntity {
+            identity: EntityIdentity(0),
+            kind: EntityContextKind::Player,
+            y,
+            descending,
+            main_hand: Some(CollisionItem {
+                item: main_hand.map_or("minecraft:air", |s| &*s.item),
+                count: main_hand.map_or(0, |s| s.count as i32),
+            }),
+        },
+        false,
+    )
+}
+
+/// `level.noCollision(player, aabb)` on world coordinates: the blocks, as the player collides
+/// with them. Guess: entity collisions (boats, shulkers) and the world border are left out, as
+/// `BodyWorld::no_collision`.
+fn player_no_collision(g: &Game<'_>, bounds: Aabb) -> bool {
+    let mut scene = collisions::SceneCollisions {
+        world: &g.world,
+        binding: g.collision,
+        subject: g
             .player
             .as_ref()
-            .map_or((0.0, false), |p| (p.position.y, p.shift_key_down));
-        CollisionContext::for_entity(
-            CollisionEntity {
-                identity: EntityIdentity(0),
-                kind: EntityContextKind::Player,
-                y,
-                descending,
-                main_hand: Some(CollisionItem {
-                    item: main_hand.map_or("minecraft:air", |s| &*s.item),
-                    count: main_hand.map_or(0, |s| s.count as i32),
-                }),
-            },
-            false,
-        )
+            .map(|p| horizon_client::collisions::PowderSnowSubject {
+                fall_distance: p.fall_distance,
+                leather_boots: p.leather_boots,
+                ..Default::default()
+            }),
+    };
+    collisions::no_collision_with_context(&mut scene, bounds, player_collision_context(g))
+}
+
+/// Starling VR (temporary): where the local player's `on_ground` was seen at each step of a
+/// tick, to find what leaves it false while standing; logged twice a second in VR.
+struct GroundTrace {
+    /// The last step that turned it from true to false, and when.
+    last_false: Option<(&'static str, Instant)>,
+    /// `on_ground` after the last step seen.
+    last: Option<bool>,
+    /// This tick's steps: (step, on_ground after it).
+    steps: Vec<(&'static str, bool)>,
+    logged: Option<Instant>,
+}
+
+static GROUND_TRACE: Mutex<GroundTrace> = Mutex::new(GroundTrace {
+    last_false: None,
+    last: None,
+    steps: Vec::new(),
+    logged: None,
+});
+
+/// Starling VR (temporary): `on_ground` after `step` of the tick (see `GroundTrace`).
+pub(in crate::game) fn vivecraft_ground_trace(step: &'static str, on_ground: Option<bool>) {
+    let Some(on_ground) = on_ground else {
+        return;
+    };
+    let mut t = GROUND_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if t.last == Some(true) && !on_ground {
+        t.last_false = Some((step, Instant::now()));
+    }
+    t.last = Some(on_ground);
+    if t.steps.len() < 16 {
+        t.steps.push((step, on_ground));
+    }
+    // The tick ends after the player's move (`net_tick`).
+    if step == "after move" {
+        let steps = std::mem::take(&mut t.steps);
+        if horizon_xr::head_look().is_some()
+            && t.logged.is_none_or(|l| l.elapsed() >= std::time::Duration::from_millis(500))
+        {
+            t.logged = Some(Instant::now());
+            log::info!(
+                "Starling VR: on ground: {:?}; last set false by {:?}",
+                steps,
+                t.last_false.map(|(s, at)| (s, at.elapsed().as_millis())),
+            );
+        }
+    }
+}
+
+impl Game<'_> {
+    /// From the `room` mixin: the game's own roomscale move does nothing with Vivecraft in;
+    /// `vivecraft_move_in_room` (from the `tick` mixin, just before) moves the player instead.
+    /// The game's was a collision move with no vertical part, which put `on_ground` to false
+    /// each tick the head moved more than a millimetre (`Entity.move` sets it from a downward
+    /// collision), so standing players mined 5 times slower, here and on the server, which
+    /// takes `onGround` from the movement packet.
+    pub(in crate::game) fn vivecraft_game_room_move(&self, _value: Option<[f32; 2]>) -> Option<[f32; 2]> {
+        None
+    }
+
+    /// `VRPlayer.doPlayerMoveInRoom`: the player follows the head as it walks in the room
+    /// (`horizon_xr::room_offset`, the head from the player's spot), set straight there
+    /// (`setPosRaw`, which leaves `onGround`, the velocity and the fall checks alone) where the
+    /// player's box fits, else, with `walkUpBlocks` (or holding a ladder with realistic
+    /// climbing) and no fall, lifted in 0.1 steps (up to 1 block, 1.6 on a climbable) onto what
+    /// the estimated torso is against. A wall that stops it leaves the head past the player,
+    /// as in Vivecraft. The `room` mixin keeps the game's own room move (a collision move with
+    /// no vertical part, which cleared `on_ground` each tick the head moved) out.
+    ///
+    /// Vivecraft runs it at the start of `VRPlayer.tick`, at the end of `LocalPlayer.aiStep`
+    /// (after the player moved); here at the start of the trackers, just before the move,
+    /// which leaves the same order between two moves.
+    /// Guess: `roomScaleMovementDelay` (2 ticks after a world scale change) is left out; the
+    /// head's spot is the VR layer's (the headset, not `getHeadPivot`'s 10 cm behind the eyes);
+    /// a rider is left to `vehicles.rs` (`canRoomscaleDismount`), as the game's move was.
+    fn vivecraft_move_in_room(&mut self, settings: &mod_vivecraft::settings::VRSettings, jumping: bool, grabbing_ladder: bool) {
+        let Some([ox, oz]) = horizon_xr::room_offset() else {
+            return;
+        };
+        if ox * ox + oz * oz <= 0.0
+            || self.sleeping.is_some()
+            || self.riding.is_some()
+            || self.screen == Screen::Dead
+            || jumping
+            || grabbing_ladder
+        {
+            return;
+        }
+        let jump_factor = self.player.as_ref().map_or(1.0, |p| {
+            horizon_client::motion::block_jump_factor_at(
+                &self.world,
+                &self.motion.blocks,
+                &self.loop_context,
+                p.position,
+                p.ground.supporting_block,
+            )
+        });
+        let Some(p) = self.player.as_ref() else {
+            return;
+        };
+        if p.shift_key_down {
+            return;
+        }
+        let f = f64::from(p.dimensions.width / 2.0);
+        let f1 = f64::from(p.dimensions.height);
+        let (mut d0, mut d1, mut d2) = (
+            p.position.x + f64::from(ox),
+            p.position.y,
+            p.position.z + f64::from(oz),
+        );
+        let box_at = |x: f64, y: f64, z: f64, half: f64| {
+            Aabb::new(Vec3::new(x - half, y, z - half), Vec3::new(x + half, y + f1, z + half))
+        };
+        let aabb = box_at(d0, d1, d2, f);
+        if player_no_collision(self, aabb) {
+            if let Some(p) = self.player.as_mut() {
+                p.position = Vec3::new(d0, d1, d2);
+                p.fall_distance = 0.0;
+            }
+            horizon_xr::room_moved([ox, oz]);
+            return;
+        }
+        let climbing = grabbing_ladder && settings.realistic_climb_enabled;
+        if !((settings.walk_up_blocks && jump_factor == 1.0 || climbing) && p.fall_distance == 0.0) {
+            return;
+        }
+        // `getEstimatedTorsoPosition`: along the look's flat direction by a quarter of its y.
+        let (sy, cy) = p.yaw.to_radians().sin_cos();
+        let (sp, cp) = p.pitch.to_radians().sin_cos();
+        let look = Vec3::new(f64::from(-sy * cp), f64::from(-sp), f64::from(cy * cp));
+        let flat = look.x.hypot(look.z);
+        let (fx, fz) = if flat > 0.0 { (look.x / flat, look.z / flat) } else { (0.0, 0.0) };
+        let k = f64::from(look.y as f32 * 0.25);
+        let torso = (d0 + fx * k, d2 + fz * k);
+        let f3 = f64::from(p.dimensions.width * 0.45);
+        let d3 = f - f3;
+        if player_no_collision(self, box_at(torso.0, d1, torso.1, d3)) {
+            return;
+        }
+        let (d4, d5) = (torso.0 - d0, torso.1 - d2);
+        let mut lifted = aabb.move_by(Vec3::new(d4, 0.0, d5));
+        let extra = if p.on_climbable && settings.realistic_climb_enabled { 6 } else { 0 };
+        for j in 0..=10 + extra {
+            lifted = lifted.move_by(Vec3::new(0.0, 0.1, 0.0));
+            if player_no_collision(self, lifted) {
+                d0 += d4;
+                d2 += d5;
+                // Guess: Vivecraft sets the position `0.1 * j` up but the box (which the next
+                // move collides from) `0.1 * (j + 1)`; Starling's box follows the position, so
+                // the position goes where the box was found free.
+                d1 +=f64::from(0.1f32 * (j + 1) as f32);
+                if let Some(p) = self.player.as_mut() {
+                    p.position = Vec3::new(d0, d1, d2);
+                    p.fall_distance = 0.0;
+                }
+                // `setRoomOrigin(roomOrigin + (d4, 0.1 j, d5))`: the room moves with the torso's
+                // step, so the head is over the player again.
+                horizon_xr::room_moved([ox, oz]);
+                // `stepSound(new BlockPos(player.position()), player.position())`.
+                let at = [d0.floor() as i32, d1.floor() as i32, d2.floor() as i32];
+                let state = self.world.block(at[0], at[1], at[2]);
+                let name = &*self.res.facts().get(state).name;
+                if !matches!(name, "minecraft:water" | "minecraft:lava") {
+                    let above = self.world.block(at[0], at[1] + 1, at[2]);
+                    let (at, state) = if &*self.res.facts().get(above).name == "minecraft:snow" {
+                        ([at[0], at[1] + 1, at[2]], above)
+                    } else {
+                        (at, state)
+                    };
+                    let sounds = self.own_sound_type(at, state, mod_api::BlockSoundCause::Step);
+                    self.play_client_player_sound(&sounds.step, sounds.volume, sounds.pitch);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -938,6 +1138,11 @@ impl Game<'_> {
         // `vrdata_world_pre` for the climb tracker, which looks up blocks with it: in the world
         // (from `base`), as the VR layer draws the hands, `eye + rotY(yaw)(p - anchor)`.
         // At `worldScale`, as the VR layer draws it.
+        // `VRPlayer.tick`: `doPlayerMoveInRoom`, then the trackers.
+        vivecraft_ground_trace("tick start (since the move)", self.player.as_ref().map(|p| p.ground.on_ground));
+        self.vivecraft_move_in_room(&settings, state.jump.isjumping(), state.climb.is_grabbing_ladder());
+        vivecraft_ground_trace("room move", self.player.as_ref().map(|p| p.ground.on_ground));
+
         let climb_world_pre = self.eye_position().map(|eye| {
             let b = base.as_dvec3();
             let eye = RVec3::new(
@@ -1010,6 +1215,7 @@ impl Game<'_> {
             }
             _ => climb.reset(&mut w),
         }
+        vivecraft_ground_trace("climb tracker", w.player().map(|p| p.ground.on_ground));
 
         // `VRPlayer.tick`: each tracker's idleTick, then doProcess when active, else reset.
         let climbey_grabbing = climb.is_climbey_climb_equipped(&w) && climb.is_grabbing_ladder();
@@ -1019,6 +1225,7 @@ impl Game<'_> {
         } else {
             jump.reset();
         }
+        vivecraft_ground_trace("jump tracker", w.player().map(|p| p.ground.on_ground));
         if run.is_active(&w, &settings) {
             run.do_process(&w, &world_pre);
         } else {
@@ -1038,6 +1245,7 @@ impl Game<'_> {
         } else {
             crawl.reset(&mut w);
         }
+        vivecraft_ground_trace("run/sneak/swim/crawl", w.player().map(|p| p.ground.on_ground));
         let screen_open = w.screen_is_open();
         let climbey_climb = climb.is_climbey_climb(&w, &settings);
         let climbey_grab_down = [w.climbey_grab_down(0), w.climbey_grab_down(1)];

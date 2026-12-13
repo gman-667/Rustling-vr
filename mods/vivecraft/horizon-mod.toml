@@ -336,3 +336,17 @@ selector = "self.tridents.push"
 require = 1
 helper = "src/mixins/vive_trident.rs"
 bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+
+# The game's own roomscale move (`room`, the head's walk from the player's spot, which it moved
+# the player by with a collision move): none, as the trackers' `VRPlayer.doPlayerMoveInRoom`
+# (body.rs) moves the player in the room itself.
+[[native.mixin]]
+id = "room"
+target = "horizon_client::game::remote::Game<'_>::tick_local_player"
+kind = "MODIFY_VARIABLE"
+variable = { name = "room", ordinal = 0, at = "STORE" }
+helper = "src/mixins/room.rs"
+bindings = [
+    { name = "game", ty = "&Game<'_>", value = "&*self" },
+    { name = "value", ty = "Option<[f32; 2]>", value = "$value" },
+]

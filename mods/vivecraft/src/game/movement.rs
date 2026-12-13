@@ -13,8 +13,8 @@
 //!   impulses, as the game's server-stick steering does (`steer`). `movementSpeedMultiplier` is
 //!   read only for KatVR and Infinadeck treadmills in Vivecraft, so it does nothing here either.
 //! - `LocalPlayer.move`'s `maxUpStep` (1.0 with `walkUpBlocks` while the block jump factor is 1,
-//!   autoJump off), for free move, sneaking off edges and walking in the room (the room's move
-//!   goes through the same collision): a `step_height` attribute modifier of the mod's own.
+//!   autoJump off), for free move and sneaking off edges: a `step_height` attribute modifier of
+//!   the mod's own. Walking in the room has its own 0.1 steps (`doPlayerMoveInRoom`, body.rs).
 //! - `VRPlayer.doPermanantLookOverride`: the player's yaw and pitch (what the server sees, and
 //!   what a use and a placement act with) toward the crosshair point, a vehicle's steering, the
 //!   raised shield's hand, or the walk's controller while sprint-jumping, gliding or swimming.

@@ -99,7 +99,7 @@ loops the host's `vivecraft:data` packets to that server's handler, so single pl
 | Feature | Java source | State | Rust location | What's missing |
 |---|---|---|---|---|
 | Free move per `vrFreeMoveMode`, analog, auto-sprint, inertia, walk-up-blocks | `VivecraftMovementInput`, `LocalPlayer` patch | Done | `movement.rs`, mixins `move`/`face` | Guesses noted in the code (friction, step modifier). |
-| Roomscale walking, real height, world scale | `doPlayerMoveInRoom`, room origin at the feet | Done | horizon-xr anchor, `xr.rs` (`camera_y`) | Roomscale step-up while walking in the room (`doPlayerMoveInRoom`'s 0.1 m steps) unverified. |
+| Roomscale walking, real height, world scale | `doPlayerMoveInRoom`, room origin at the feet | Done | horizon-xr anchor, `xr.rs` (`camera_y`), `body.rs` (`vivecraft_move_in_room`, `room` mixin) | `setPosRaw` and the 0.1 m step-up ported (the game's own collision move cleared `on_ground`); `roomScaleMovementDelay` and `getHeadPivot`'s offset left out. |
 | Seated mode | `seated`, keyhole, `seatedFreeMove` | Done | `xr.rs`, horizon-xr `apply_seated` | Guesses on keyhole source. |
 | Height calibration | `AutoCalibration.calibrateManual` | Done | `xr.rs::vivecraft_calibrate_height`, pause page | n/a |
 | Standing origin offset, fly direction | `allowStandingOriginOffset`, `vrFreeMoveFlyMode` | Missing | n/a | n/a |
