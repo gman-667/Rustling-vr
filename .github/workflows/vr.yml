@@ -47,8 +47,12 @@ jobs:
           test -n "$KEYSTORE" || exit 0
           mkdir -p target/android
           echo "$KEYSTORE" | base64 -d > target/android/debug.keystore
+      # The Rust cache restores target/, where inline.py keeps its backup: a previous run's
+      # would read as "already applied" on this fresh checkout.
       - name: Inline the Vivecraft mod
-        run: python mods/vivecraft/dev/inline.py apply
+        run: |
+          rm -rf target/vivecraft-inline
+          python mods/vivecraft/dev/inline.py apply
       - name: Build the VR APK
         run: python packaging/android/build_apk.py --vr
       - name: Name it after the commit
