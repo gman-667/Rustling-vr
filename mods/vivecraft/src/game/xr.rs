@@ -32,16 +32,10 @@ static BODY: std::sync::Mutex<Option<(f32, f32, bool)>> = std::sync::Mutex::new(
 /// `layout`.
 static ROTATE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// What the buttons give beyond `mcvr::Buttons`, from the last frame: how far each trigger is
-/// pulled (`[right, left]`, in a world only; `keyTeleportFallback`'s analog value) and whether
-/// the pause button is held past its long press (`vivecraft.key.toggleKeyboard`, Y's `long`).
-static TRIGGER_PULL: std::sync::Mutex<[f32; 2]> = std::sync::Mutex::new([0.0; 2]);
+/// What the buttons give beyond `mcvr::Buttons`, from the last frame: whether the pause button
+/// is held past its long press (`vivecraft.key.toggleKeyboard`, Y's `long`). (The triggers'
+/// pull was `keyTeleportFallback`'s analog value; the fallback is on B now, movement.rs.)
 static PAUSE_LONG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// How far the triggers are pulled, `[right, left]` (0 off a world).
-pub(in crate::game) fn vivecraft_trigger_pull() -> [f32; 2] {
-    *TRIGGER_PULL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// The pause button (Y, B with `reverseHands`) is held past its long press.
 pub(in crate::game) fn vivecraft_pause_long() -> bool {
@@ -239,7 +233,6 @@ impl Extension for Vivecraft {
             stick: b.stick,
             ingame: b.ingame,
         });
-        *TRIGGER_PULL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = b.trigger_pull;
         PAUSE_LONG.store(b.pause_long, std::sync::atomic::Ordering::Relaxed);
     }
 

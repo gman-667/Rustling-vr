@@ -1,5 +1,6 @@
-//! Starling VR: Vivecraft's `TeleportTracker` in the game. The left trigger (`keyTeleport`,
-//! Vivecraft's Oculus Touch default) aims the arc from the left controller while it is held,
+//! Starling VR: Vivecraft's `TeleportTracker` in the game. B (`keyTeleport`; Starling's
+//! layout, the user's choice: Vivecraft's Oculus Touch default is the left trigger, which here
+//! uses items) aims the arc from the left controller while it is held,
 //! and letting go teleports to where the arc lands, as Vivecraft's "Arc" style does
 //! (`teleportOnRelease`, `arcAiming`). Teleport is on while free move is not forced
 //! (`VRPlayer.isTeleportEnabled`), as in Vivecraft.
@@ -330,7 +331,7 @@ impl Game<'_> {
         super::fnr_vivecraft_network::vivecraft_teleport_supported()
     }
 
-    /// `VRPlayer.isTeleportEnabled()`: while it is not, the left trigger is
+    /// `VRPlayer.isTeleportEnabled()`: while it is not, the teleport button (B) is
     /// `keyTeleportFallback` (`updateTeleportKeys`), which walks forward (movement.rs).
     pub(in crate::game) fn vivecraft_teleport_enabled(&self) -> bool {
         teleport_enabled(self.teleport_server_supported(), &mod_vivecraft::settings::shared())
@@ -415,12 +416,11 @@ impl Game<'_> {
         let arc_hand = hands[usize::from(!settings.seated)];
         let tracked = poses.controllers[arc_hand].is_some();
         let aim = hands.map(|h| poses.controllers[h].map_or(Quat::IDENTITY, |p| p.rotation));
-        // keyTeleport: the left trigger in the in-game action set (Oculus Touch's default).
-        // Guess: with the hands reversed it moves to the off hand, the right.
-        // The Climb Claws grab (`keyClimbeyGrab`, the contextual set) outranks it while enabled.
-        let key_teleport = buttons.ingame
-            && buttons.trigger[hands[1]]
-            && !super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(1);
+        // keyTeleport: the main hand's B (Y with the hands reversed), Starling's layout at the
+        // user's request (Oculus Touch's default is the left trigger, now the use key). The arc
+        // still comes from the off hand, as Vivecraft's does whatever button it is bound to.
+        // (The Climb Claws grab is on the triggers and grips, so it no longer competes.)
+        let key_teleport = buttons.ingame && buttons.secondary[hands[0]];
         let screen_open = self.screen != Screen::Playing;
 
         let Teleport {

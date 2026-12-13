@@ -635,7 +635,9 @@ impl Game<'_> {
     /// swung and spent (or, with infinite materials, kept) the item, or that
     /// started using it.
     pub(super) fn use_with_hand(&mut self) -> Result<()> {
-        if self.clicks.destroying.active || self.hands_busy() {
+        // Vivecraft standing uses while a break runs (`!isDestroying() || !seated`; the kept
+        // break, `Game::set_keep_break_on_release`).
+        if (self.clicks.destroying.active && !Game::keep_break_on_release()) || self.hands_busy() {
             return Ok(());
         }
         let before = [self.stack_in(self.selected).cloned(), self.offhand.clone()];

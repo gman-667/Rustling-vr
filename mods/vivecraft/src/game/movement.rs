@@ -3,7 +3,7 @@
 //! - `VivecraftMovementInput.tick`: the free-move stick (`vivecraft.key.freeMoveStrafe`, the left
 //!   stick, the right one with `reverseHands`) read raw, as analog or digital movement
 //!   (`analogMovement`), with auto-sprint (`autoSprint`, `autoSprintThreshold`); with teleport
-//!   off, the off hand's trigger walks forward (`keyTeleportFallback`). The `move` mixin
+//!   off, the teleport button (B, Y reversed) walks forward (`keyTeleportFallback`). The `move` mixin
 //!   (`mod_movement_keys`) puts it in the keys.
 //! - `LocalPlayer.moveRelative`: the direction the stick walks (`vrFreeMoveMode`: the off-hand
 //!   controller, the HMD, run-in-place (`body.rs`) or the room; the HMD while jumping), the
@@ -22,6 +22,7 @@
 //!   mixin hands it to `interaction_rotation`.
 //! - `reverseHands`: the main hand's ray is the crosshair (`aim` mixin on `xr_aim`), and the
 //!   in-game pad roles follow `oculus_defaults_reversed.json` (`pad` mixin on `poll_pads`).
+//!   Either way the off hand's trigger is the use key (Starling's layout: B/Y teleports).
 use super::*;
 
 use std::sync::Mutex;
@@ -330,22 +331,22 @@ impl Game<'_> {
         let raw = buttons.stick[button_hand(&settings, 1)];
         let [x, y] = horizon_client::gamepad::radial(raw, STICK_DEADZONE);
         let moving = buttons.ingame && (x != 0.0 || y != 0.0);
-        // `keyTeleportFallback`: the off hand's trigger pulled (oculus_defaults.json's `pull` on
-        // the left trigger, the right one reversed), its action enabled only while teleport is
-        // not (`VRPlayer.updateTeleportKeys`). Guess: not while InteractTracker owns that hand
-        // (`keyVRInteract`'s priority over the in-game set).
+        // `keyTeleportFallback`: on the teleport button, the main hand's B (Y reversed), as
+        // the user asked (oculus_defaults.json has it as the left trigger's `pull`, which is
+        // the use key here), its action enabled only while teleport is not
+        // (`VRPlayer.updateTeleportKeys`). Guess: a button's analog value is 1 while held (so
+        // with `analogMovement` and `autoSprint` it walks at full speed and sprints).
         let fallback = if buttons.ingame
             && !moving
-            && !super::fnr_vivecraft_hands::vivecraft_interact_owns(1)
-            && !super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(1)
+            && buttons.secondary[button_hand(&settings, 0)]
             && !self.vivecraft_teleport_enabled()
         {
-            super::fnr_vivecraft_xr::vivecraft_trigger_pull()[button_hand(&settings, 1)]
+            1.0
         } else {
             0.0
         };
         // `[forwardImpulse, leftImpulse]`, the value auto-sprint reads and whether it does
-        // (`flag1`): the stick; else analog, the trigger's value past a 0.05 deadzone
+        // (`flag1`): the stick; else analog, the button's value past a 0.05 deadzone
         // (`Utils.applyDeadzone`); else digital, `keyTeleportFallback.isDown()` (past 0.5)
         // as the forward key, with no auto-sprint.
         let input = if moving {
@@ -543,30 +544,46 @@ impl Game<'_> {
         }
     }
 
-    /// The `pad` mixin (`poll_pads`' controller state): with `reverseHands` in a world, the
-    /// in-game roles move as `oculus_defaults_reversed.json` has them: the right stick walks and
-    /// its click jumps, the left stick's click sneaks, the left trigger attacks, X uses, A opens
-    /// the inventory. The grips stay (left back, right on). The pause (`ingameMenuButton`) is on
-    /// B: the VR layer puts its pause there itself (`ext::Layout::reverse_hands`, from xr.rs),
-    /// as it turns with the left stick, so the state's Start is kept; the radial menu is on Y
-    /// (radial.rs). Guess: the menu button pauses too.
+    /// The `pad` mixin (`poll_pads`' controller state), in a world on the headset.
+    ///
+    /// Starling's layout (the user's): the off hand's trigger is the use key (`key.use`, held it
+    /// repeats as vanilla's) instead of Vivecraft's teleport, which moves to B (teleport.rs);
+    /// the radial menu moves from B to A (radial.rs). The VR layer already puts the left
+    /// trigger on the pad's use trigger with a VR mod; here it is let go while the off hand's
+    /// trigger is someone else's: Vivecraft's radial menu or keyboard, InteractTracker's
+    /// `keyVRInteract` on that hand (priority over the in-game set) or the Climb Claws grab.
+    ///
+    /// With `reverseHands` (`oculus_defaults_reversed.json`, mirrored the same way): the right
+    /// stick walks and its click jumps, the left stick's click sneaks, the left trigger attacks,
+    /// the right trigger uses, A opens the inventory, X the radial menu and Y teleports. The
+    /// grips stay (left back, right on). The pause (`ingameMenuButton`) is on B: the VR layer
+    /// puts its pause there itself (`ext::Layout::reverse_hands`, from xr.rs), as it turns with
+    /// the left stick, so the state's Start is kept. Guess: the menu button pauses too.
     pub(in crate::game) fn vivecraft_reversed_pad(&self, state: PadState) -> PadState {
         let settings = mod_vivecraft::settings::shared().clone();
         let buttons = mcvr::buttons();
-        if !settings.reverse_hands || !buttons.ingame || horizon_xr::head_look().is_none() {
+        if !buttons.ingame || horizon_xr::head_look().is_none() {
             return state;
         }
-        // mcvr's buttons: [right, left].
-        let overlay = mcvr::radial_quad().is_some()
-            || super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
-            || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0);
+        // Vivecraft controller `c`'s trigger is someone else's (radial menu, interact, claws).
+        let taken = |c: usize| {
+            mcvr::radial_quad().is_some()
+                || super::fnr_vivecraft_hands::vivecraft_interact_owns(c)
+                || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(c)
+        };
+        // mcvr's buttons: [right, left]; the off hand's (controller 1) trigger is the use key.
+        let use_trigger = buttons.trigger[button_hand(&settings, 1)] && !taken(1);
         let mut out = state;
+        if !settings.reverse_hands {
+            // triggers: [use, attack]; the attack (the right trigger) as the VR layer has it.
+            out.triggers[0] = if use_trigger { 1.0 } else { 0.0 };
+            return out;
+        }
         out.left = buttons.stick[0];
         out.right = [0.0, 0.0];
-        // triggers: [use, attack] as the VR layer maps them (A, the right trigger).
         out.triggers = [
-            if buttons.primary[1] { 1.0 } else { 0.0 },
-            if buttons.trigger[1] && !overlay { 1.0 } else { 0.0 },
+            if use_trigger { 1.0 } else { 0.0 },
+            if buttons.trigger[1] && !taken(0) { 1.0 } else { 0.0 },
         ];
         out.set(Button::South, buttons.stick_click[0]);
         out.set(Button::RightStick, buttons.stick_click[1]);

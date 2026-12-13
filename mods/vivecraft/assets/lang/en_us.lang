@@ -446,7 +446,7 @@ vivecraft.options.SEATED_FREE_MOVE.tooltip=Which locomotion mode to use in seate
   Free Move: WASD movement like vanilla Minecraft.
 
 vivecraft.options.FORCE_STANDING_FREE_MOVE.tooltip=Forces the use of the fallback walk forwards \
-binding (left trigger by default). For more movement \
+binding (B here: Starling's layout; Vivecraft's default is the left trigger). For more movement \
 options, edit the SteamVR controller bindings.\n\
 \n\
 Note that this disables the teleport binding.

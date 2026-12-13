@@ -732,20 +732,25 @@ impl Controls {
             // step the hotbar, the left stick walks and its click jumps, the right stick
             // turns (the headset's snap turn) and its click sneaks, B opens the radial menu,
             // X the inventory and Y (or the menu button) the pause menu.
+            // With a VR mod, Starling's layout (the user's): the left trigger uses (Vivecraft's
+            // teleport, which the mod moves to B, and its radial menu to A); the mod lets the
+            // use go while its own overlay or trackers hold that trigger (its `pad` mixin).
+            let use_down = if crate::ext::has_extension() { self.triggers[0] } else { a };
             let axes = Axes {
                 x: stick[0][0],
                 // Android's y axes grow downwards.
                 y: -stick[0][1],
-                ltrigger: if a { 1.0 } else { 0.0 },
+                ltrigger: if use_down { 1.0 } else { 0.0 },
                 rtrigger: if overlay { 0.0 } else { trigger[1] },
                 ..Axes::default()
             };
             let buttons = vec![
                 (Button::South, clicks[0]),
                 (Button::North, x),
-                // B is Vivecraft's radial menu (`vivecraft.key.radialmenu`), on the game's side.
-                // (B with the mod's hands reversed; on a short press's release with its long
-                // press.)
+                // A and B are the mod's with one (Starling's layout: the radial menu and
+                // teleport, read on the game's side), B Vivecraft's radial menu otherwise.
+                // (The pause: B with the mod's hands reversed; on a short press's release with
+                // its long press.)
                 // With `pause_button_mod` the mod does the pause button's click (Vivecraft's
                 // `keyMenuButton`: a press that closes its radial menu or keyboard doesn't pause).
                 (Button::Start, (pause && !self.pause_button_mod) || menu),

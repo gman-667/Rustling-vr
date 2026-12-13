@@ -56,8 +56,13 @@ impl Game<'_> {
     /// Minecraft.startUseItem: use one crosshair target, then the item itself.
     fn remote_use_inner(&mut self, attempt: mod_api::InteractionAttempt) {
         // Minecraft.startUseItem returns before resetting rightClickDelay
-        // while a survival block break is active.
-        if self.remote.as_ref().is_some_and(|r| r.is_destroying) {
+        // while a survival block break is active. Vivecraft standing
+        // (`if (!this.gameMode.isDestroying() || !this.vrSettings.seated)`,
+        // [`KEEP_BREAK_ON_RELEASE`]) uses anyway: its kept break would
+        // otherwise block every use until it finished.
+        if self.remote.as_ref().is_some_and(|r| r.is_destroying)
+            && !KEEP_BREAK_ON_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         self.use_delay = 4;

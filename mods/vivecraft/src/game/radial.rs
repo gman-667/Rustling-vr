@@ -1,5 +1,6 @@
-//! Starling VR: Vivecraft's radial menu (`RadialHandler`, `GuiRadial`) in the game. B (Y with
-//! `reverseHands`, oculus_defaults_reversed.json) opens and closes it as `MCVR.processBindings`
+//! Starling VR: Vivecraft's radial menu (`RadialHandler`, `GuiRadial`) in the game. A (X with
+//! `reverseHands`; Starling's layout: Vivecraft's oculus_defaults.json has it on B, which
+//! teleports here) opens and closes it as `MCVR.processBindings`
 //! does with `keyRadialMenu`; both controllers point at it
 //! and their triggers press (`RadialHandler.processBindings`), and a press clicks the key
 //! binding its button names. Its picture is drawn at the end of the HUD batch, from
@@ -48,8 +49,9 @@ struct Radial {
 
 /// `mcvr::Buttons` (`[right, left]`) in Vivecraft's controller order (0 the main hand, 1 the
 /// other: swapped with `reverseHands`, as `MCOpenVR` swaps the controllers), so the main hand's
-/// B (Y reversed) is `secondary[0]` (`keyRadialMenu`) and the other's Y (B reversed)
-/// `secondary[1]` (`keyMenuButton`).
+/// A (X reversed) is `primary[0]` (`keyRadialMenu` in Starling's layout), its B (Y reversed)
+/// `secondary[0]` (`keyTeleport`, teleport.rs) and the other's Y (B reversed) `secondary[1]`
+/// (`keyMenuButton`).
 fn vivecraft_order(b: mcvr::Buttons, reversed: bool) -> mcvr::Buttons {
     if !reversed {
         return b;
@@ -231,9 +233,11 @@ impl Game<'_> {
         {
             radial.handler.set_overlay_showing(false, None, &settings, &ctx, gui, &key_name, &text_width);
         }
-        // MCVR.processBindings: keyRadialMenu (the main hand's B, Y reversed) toggles it, from
-        // controller 0 (`ControllerType.RIGHT`, the main hand either way).
-        if playing && buttons.secondary[0] && !last.secondary[0] {
+        // MCVR.processBindings: keyRadialMenu toggles it, from controller 0
+        // (`ControllerType.RIGHT`, the main hand either way). Starling's layout: the main hand's
+        // A (X reversed), freed by the use key moving to the left trigger (Guess: the user asked
+        // only for B to teleport; Vivecraft's own button for it is B).
+        if playing && buttons.primary[0] && !last.primary[0] {
             let showing = !radial.handler.is_showing();
             radial.handler.set_overlay_showing(
                 showing,
@@ -268,7 +272,7 @@ impl Game<'_> {
                 buttons.trigger[1] && !last.trigger[1],
             ],
             click_down: buttons.trigger,
-            radial_menu_down: buttons.secondary[0],
+            radial_menu_down: buttons.primary[0],
         };
         let events =
             radial.handler.process_bindings(&settings, &input, gui, size, &key_name, &text_width);
