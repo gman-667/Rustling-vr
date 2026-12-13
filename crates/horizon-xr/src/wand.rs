@@ -29,7 +29,7 @@ pub(crate) struct PadInput {
     pub menu: bool,
 }
 
-type Corner = (Vec3, Vec3, [f32; 3]);
+pub(crate) type Corner = (Vec3, Vec3, [f32; 3]);
 
 const BODY: [f32; 3] = [0.075, 0.075, 0.085];
 const RING: [f32; 3] = [0.05, 0.05, 0.058];

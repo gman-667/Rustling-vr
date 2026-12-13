@@ -24,6 +24,22 @@ draws the eyes at the headset's eye size, the GUI and radial quads (`gfx/xr_gui.
 Single player has no server connection in Starling: its integrated server runs inside the window's `Game`. `src/game/network.rs`
 loops the host's `vivecraft:data` packets to that server's handler, so single player is a Vivecraft server as in Vivecraft.
 
+### The real Vive wand on the menus (copy it yourself)
+
+The controllers on the menus can be SteamVR's own HTC Vive wand model (`crates/horizon-xr/src/vive.rs`), with its trigger,
+grips, trackpad and buttons moving with the Quest controller. Valve's model is not included in the repo or the APK, for
+licensing reasons: copy it from your own SteamVR install. Without it the built-in original wand (`wand.rs`) is drawn, and
+the log says `Starling VR: no Vive controller model at <path>, drawing the built-in wand`.
+
+1. On the PC, find `Steam\steamapps\common\SteamVR\resources\rendermodels\vive_controller` (the `.obj`, `.mtl`, `.png`
+   and `.json` files in it; nothing else is needed).
+2. Push the folder to the Quest's Starling folder:
+   `adb push "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\resources\rendermodels\vive_controller" /sdcard/Starling/controllers/vive_controller`
+   (if `adb push` nests it as `.../vive_controller/vive_controller`, move the files up one level; `body.obj` must be at
+   `/sdcard/Starling/controllers/vive_controller/body.obj`). Also looked for under the game folder in use and the app's own
+   files (`controllers/vive_controller`).
+3. Restart Starling. The log says `Starling VR: Vive controller model from <path>` when it is drawn.
+
 ---
 
 ## 1. Gameplay trackers (`org.vivecraft.gameplay.trackers`, `VRPlayer`)

@@ -1,6 +1,7 @@
-//! The controllers in the headset: on the menus a wand-style model of each controller
-//! (`wand.rs`, its parts moving with the real one's inputs; the runtime's own Touch model only
-//! if the wand cannot be built) and, from the hand that points, a laser to the window, drawn in
+//! The controllers in the headset: on the menus the HTC Vive wand of each controller (SteamVR's
+//! own model when the player put a copy on the headset, `vive.rs`; else the original wand of
+//! `wand.rs`; either way its parts moving with the real one's inputs; the runtime's own Touch
+//! model only if the wand cannot be built) and, from the hand that points, a laser to the window, drawn in
 //! stereo on a projection layer over the window (transparent everywhere else). In a world with
 //! no screen open no controller is drawn: Vivecraft shows its arms and hands there, and the
 //! controller only where it shows its menu hand (`renderVRHands`' `menuhandright` /
@@ -49,6 +50,229 @@ pub(crate) struct Hands {
     models: [Option<crate::models::Model>; 2],
     model_wait: u32,
     wand_failed: bool,
+    /// SteamVR's Vive wand, read on its own thread, then on the GPU.
+    vive: Vive,
+    format: wgpu::TextureFormat,
+}
+
+/// SteamVR's Vive wand (`vive.rs`): loading, drawn, or not there (the built-in wand stands in).
+enum Vive {
+    Loading(std::sync::mpsc::Receiver<Result<crate::vive::Model, (std::path::PathBuf, String)>>),
+    Ready(Box<ViveGpu>),
+    Off,
+}
+
+struct ViveGpu {
+    model: crate::vive::Model,
+    pipeline: wgpu::RenderPipeline,
+    eye_layout: wgpu::BindGroupLayout,
+    /// Each texture's bind group, by the model's texture index.
+    textures: Vec<wgpu::BindGroup>,
+}
+
+/// A textured corner in the LOCAL space: position and light, texture coordinate.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TexVertex {
+    pos_lit: [f32; 4],
+    uv: [f32; 2],
+}
+
+const TEXTURED: &str = r"
+struct Eye {
+    m: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> eye: Eye;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) lit: f32,
+};
+
+@vertex
+fn vs(@location(0) pos_lit: vec4<f32>, @location(1) uv: vec2<f32>) -> Out {
+    var out: Out;
+    out.position = eye.m * vec4<f32>(pos_lit.xyz, 1.0);
+    out.uv = uv;
+    out.lit = pos_lit.w;
+    return out;
+}
+
+@fragment
+fn fs(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(tex, samp, in.uv).rgb * in.lit, 1.0);
+}
+";
+
+impl ViveGpu {
+    /// The model's textures (uploaded by `encoder`) and its pipeline. Any refusal is an error.
+    fn new(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        model: crate::vive::Model,
+    ) -> Result<Self, String> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let eye_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xr vive eye"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("xr vive texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("xr vive"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let mut textures = Vec::new();
+        for image in &model.textures {
+            let (width, height, _) = image.levels[0];
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("xr vive"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: image.levels.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            for (level, (w, h, texels)) in image.levels.iter().enumerate() {
+                // Rows padded to the copy's alignment.
+                let row = *w as usize * 4;
+                let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+                let bytes: Vec<u8> = if padded == row {
+                    texels.clone()
+                } else {
+                    texels
+                        .chunks_exact(row)
+                        .flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(0, padded - row)))
+                        .collect()
+                };
+                let upload = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("xr vive"),
+                    contents: &bytes,
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                });
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &upload,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded as u32),
+                            rows_per_image: Some(*h),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
+                );
+            }
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            textures.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("xr vive"),
+                layout: &texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            }));
+        }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("xr vive"),
+            source: wgpu::ShaderSource::Wgsl(TEXTURED.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("xr vive"),
+            bind_group_layouts: &[Some(&eye_layout), Some(&texture_layout)],
+            ..Default::default()
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("xr vive"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TexVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mut popped = std::pin::pin!(scope.pop());
+        let caught = match popped
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(caught) => caught,
+            // Native wgpu answers at once; a scope still open is taken as fine.
+            std::task::Poll::Pending => None,
+        };
+        if let Some(err) = caught {
+            return Err(format!("refused by the GPU: {err}"));
+        }
+        Ok(Self { model, pipeline, eye_layout, textures })
+    }
 }
 
 #[repr(C)]
@@ -179,6 +403,23 @@ impl Hands {
             models: [None, None],
             model_wait: 0,
             wand_failed: false,
+            vive: {
+                // Read off the frame's thread: the files are a few megabytes.
+                let (send, receive) = std::sync::mpsc::channel();
+                let spawned = std::thread::Builder::new()
+                    .name("xr vive model".into())
+                    .spawn(move || {
+                        let _ = send.send(crate::vive::load());
+                    });
+                match spawned {
+                    Ok(_) => Vive::Loading(receive),
+                    Err(err) => {
+                        no_vive(&crate::vive::folders()[0], &err.to_string());
+                        Vive::Off
+                    }
+                }
+            },
+            format,
         })
     }
 
@@ -215,12 +456,109 @@ impl Hands {
                 self.model_wait -= 1;
             }
         }
-        let triangles = triangles(scene, &self.models, &mut self.wand_failed);
+        if let Vive::Loading(receive) = &self.vive {
+            match receive.try_recv() {
+                Ok(Ok(model)) => {
+                    let folder = model.folder.clone();
+                    self.vive = match ViveGpu::new(device, encoder, self.format, model) {
+                        Ok(gpu) => {
+                            log::info!("Starling VR: Vive controller model from {}", folder.display());
+                            Vive::Ready(Box::new(gpu))
+                        }
+                        Err(err) => {
+                            no_vive(&folder, &err);
+                            Vive::Off
+                        }
+                    };
+                }
+                Ok(Err((folder, err))) => {
+                    no_vive(&folder, &err);
+                    self.vive = Vive::Off;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    no_vive(&crate::vive::folders()[0], "its loader stopped");
+                    self.vive = Vive::Off;
+                }
+            }
+        }
+        // SteamVR's wand on each grip shown, by texture (its flat touch highlight with the rest).
+        let mut flat_extra = Vec::new();
+        let mut textured: Vec<Vec<TexVertex>> = Vec::new();
+        let mut vive_hands = [false; 2];
+        if let Vive::Ready(gpu) = &self.vive {
+            textured = (0..gpu.textures.len()).map(|_| Vec::new()).collect();
+            for hand in 0..2 {
+                let Some(grip) = scene.grips[hand].filter(|_| scene.show[hand]) else { continue };
+                vive_hands[hand] = true;
+                let posed = gpu.model.pose(&scene.pads[hand]);
+                for (out, batch) in textured.iter_mut().zip(&posed.batches) {
+                    out.extend(batch.iter().map(|(p, n, uv)| {
+                        let p = math::transform(grip, Vec3 { x: p[0], y: p[1], z: p[2] });
+                        let lit = light(grip, Vec3 { x: n[0], y: n[1], z: n[2] });
+                        TexVertex { pos_lit: [p.x, p.y, p.z, lit], uv: *uv }
+                    }));
+                }
+                for (p, n, color) in &posed.flat {
+                    let lit = light(grip, *n);
+                    flat_extra.push((math::transform(grip, *p), [color[0] * lit, color[1] * lit, color[2] * lit, 1.0]));
+                }
+            }
+        }
+        let mut triangles = triangles(scene, &self.models, &mut self.wand_failed, vive_hands);
+        triangles.append(&mut flat_extra);
+        let textured_count: usize = textured.iter().map(Vec::len).sum();
         // Nothing to draw (in a world with no screen open): no layer this frame.
-        if triangles.is_empty() {
+        if triangles.is_empty() && textured_count == 0 {
             return Ok(false);
         }
+        // The textured corners in one buffer for both eyes, each texture's run in it.
+        let mut runs = Vec::new();
+        let textured_buffer = (textured_count > 0).then(|| {
+            let mut bytes = Vec::with_capacity(textured_count * std::mem::size_of::<TexVertex>());
+            let mut start = 0u32;
+            for (texture, batch) in textured.iter().enumerate() {
+                if !batch.is_empty() {
+                    runs.push((texture, start..start + batch.len() as u32));
+                    start += batch.len() as u32;
+                }
+                for v in batch {
+                    bytes.extend(v.pos_lit.iter().chain(&v.uv).flat_map(|f| f.to_ne_bytes()));
+                }
+            }
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("xr vive"),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
         for (eye, view) in self.eyes.iter_mut().zip(&views) {
+            // The eye's matrix for the textured corners: `clip` is affine in the point.
+            let eye_group = match (&self.vive, &textured_buffer) {
+                (Vive::Ready(gpu), Some(_)) => {
+                    let o = clip(view, Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+                    let mut m = [0.0f32; 16];
+                    for (j, e) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].iter().enumerate() {
+                        let c = clip(view, Vec3 { x: e[0], y: e[1], z: e[2] });
+                        for i in 0..4 {
+                            m[j * 4 + i] = c[i] - o[i];
+                        }
+                    }
+                    m[12..16].copy_from_slice(&o);
+                    let bytes: Vec<u8> = m.iter().flat_map(|f| f.to_ne_bytes()).collect();
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("xr vive eye"),
+                        contents: &bytes,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("xr vive eye"),
+                        layout: &gpu.eye_layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    }))
+                }
+                _ => None,
+            };
             let index = eye.swapchain.acquire_image()?;
             eye.swapchain.wait_image(xr::Duration::INFINITE)?;
             let vertices: Vec<Vertex> = triangles
@@ -267,6 +605,15 @@ impl Hands {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..vertices.len() as u32, 0..1);
+            }
+            if let (Vive::Ready(gpu), Some(buffer), Some(eye_group)) = (&self.vive, &textured_buffer, &eye_group) {
+                pass.set_pipeline(&gpu.pipeline);
+                pass.set_bind_group(0, eye_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                for (texture, range) in &runs {
+                    pass.set_bind_group(1, &gpu.textures[*texture], &[]);
+                    pass.draw(range.clone(), 0..1);
+                }
             }
         }
         self.views = views;
@@ -327,6 +674,22 @@ fn clip(view: &xr::View, p: Vec3) -> [f32; 4] {
     ]
 }
 
+/// The one line said when SteamVR's wand is not drawn.
+fn no_vive(folder: &std::path::Path, err: &str) {
+    log::info!(
+        "Starling VR: no Vive controller model at {}, drawing the built-in wand ({err})",
+        folder.display()
+    );
+}
+
+/// The light on a corner of normal `n` (the grip's frame) on `grip`: from above and a little
+/// ahead, as on the wand.
+fn light(grip: xr::Posef, n: Vec3) -> f32 {
+    let light = Vec3 { x: 0.3, y: 0.9, z: 0.3 };
+    let n = math::rotate(grip.orientation, n);
+    0.45 + 0.55 * (n.x * light.x + n.y * light.y + n.z * light.z).max(0.0)
+}
+
 /// Premultiplied linear colours.
 const BODY: [f32; 4] = [0.05, 0.05, 0.06, 1.0];
 const RING: [f32; 4] = [0.22, 0.22, 0.25, 1.0];
@@ -334,17 +697,20 @@ const BUTTONS: [f32; 4] = [0.5, 0.5, 0.55, 1.0];
 const LASER: [f32; 4] = [0.35, 0.35, 0.35, 0.35];
 const LASER_ON: [f32; 4] = [0.15, 0.45, 0.9, 0.9];
 
-/// The scene's triangles, in the LOCAL space: each controller shown (`Scene::show`) as the wand
+/// The scene's flat triangles, in the LOCAL space: each controller shown (`Scene::show`) and not
+/// drawn as SteamVR's wand (`vive_hands`) as the built-in wand
 /// on its grip pose (else the runtime's model, else a few boxes along its aim pose), and the
 /// laser a thin box from the pointing hand.
 fn triangles(
     scene: &Scene,
     models: &[Option<crate::models::Model>; 2],
     wand_failed: &mut bool,
+    vive_hands: [bool; 2],
 ) -> Vec<(Vec3, [f32; 4])> {
     let mut out = Vec::new();
     for hand in 0..2 {
-        if !scene.show[hand] {
+        // SteamVR's wand is drawn there (textured, apart).
+        if !scene.show[hand] || vive_hands[hand] {
             continue;
         }
         let wand = match scene.grips[hand] {
@@ -363,10 +729,8 @@ fn triangles(
         // The wand (else the runtime's model) on the grip, lit from above and a little ahead.
         let corners = wand.as_deref().or_else(|| models[hand].as_ref().map(|m| m.corners.as_slice()));
         if let (Some(corners), Some(grip)) = (corners, scene.grips[hand]) {
-            let light = Vec3 { x: 0.3, y: 0.9, z: 0.3 };
             for (p, n, color) in corners {
-                let n = math::rotate(grip.orientation, *n);
-                let lit = 0.45 + 0.55 * (n.x * light.x + n.y * light.y + n.z * light.z).max(0.0);
+                let lit = light(grip, *n);
                 out.push((
                     math::transform(grip, *p),
                     [color[0] * lit, color[1] * lit, color[2] * lit, 1.0],

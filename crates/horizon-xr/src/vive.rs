@@ -1,0 +1,537 @@
+//! The real HTC Vive wand on the menus, from a copy of SteamVR's own render model the player puts
+//! on the headset themselves (`controllers/vive_controller/` in the Starling folder: the `.obj`,
+//! `.mtl` and `.png` files of `SteamVR\resources\rendermodels\vive_controller`). Valve's model is
+//! not ours to ship, so it is never in the repo or the APK; without it (or on any error reading
+//! it) the original wand of `wand.rs` is drawn instead.
+//!
+//! Each component (`body`, `trigger`, `trackpad`, `trackpad_touch`, `lgrip`, `rgrip`, `button`,
+//! `sys_button`, `led`, `status`, ...) is its own OBJ in SteamVR's controller frame (metres, +y
+//! up, -z forward); they are posed on the grip pose and moved from the Quest controller's raw
+//! inputs as `wand.rs` moves its parts: the trigger turns about its hinge, the grips squeeze in,
+//! the touch dot sits where the stick points, the pad sinks on a stick click, the menu and
+//! system buttons press in. SteamVR's `vive_controller` is ambidextrous: both hands use it.
+
+use std::path::{Path, PathBuf};
+
+use crate::wand::PadInput;
+
+/// A textured corner: position, normal (unit), texture coordinate (0,0 top left).
+pub(crate) type TexCorner = ([f32; 3], [f32; 3], [f32; 2]);
+
+/// An RGBA8 (sRGB) image and its mip chain, largest first.
+pub(crate) struct Image {
+    pub levels: Vec<(u32, u32, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Static,
+    Trigger,
+    Grip,
+    Trackpad,
+    Touch,
+    /// The menu button, over the pad.
+    Menu,
+    /// The system button, under the pad.
+    System,
+    Hidden,
+}
+
+struct Mesh {
+    corners: Vec<TexCorner>,
+    texture: usize,
+}
+
+struct Part {
+    kind: Kind,
+    meshes: Vec<Mesh>,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+/// The model, ready to pose.
+pub(crate) struct Model {
+    parts: Vec<Part>,
+    pub textures: Vec<Image>,
+    /// SteamVR's `handgrip` in the model's frame: its origin and its rotation (columns: its axes).
+    grip_origin: [f32; 3],
+    grip_axes: [[f32; 3]; 3],
+    /// The trackpad's face: its centre on top, its normal, its radius.
+    pad: Option<([f32; 3], [f32; 3], f32)>,
+    /// The folder it was read from.
+    pub folder: PathBuf,
+}
+
+/// One frame's controller in the grip pose's frame: textured triangles by texture, and flat
+/// ones (the touch highlight when the model has no `trackpad_touch`).
+pub(crate) struct Posed {
+    pub batches: Vec<Vec<TexCorner>>,
+    pub flat: Vec<crate::wand::Corner>,
+}
+
+/// Where the model is looked for, the first first: shared storage's Starling folder (where the
+/// player can `adb push` it), then the game folder in use and the app's own files.
+pub(crate) fn folders() -> Vec<PathBuf> {
+    const SUB: &str = "controllers/vive_controller";
+    let mut out = vec![PathBuf::from("/sdcard/Starling").join(SUB)];
+    for key in ["HORIZON_HOME", "HORIZON_PRIVATE"] {
+        if let Some(dir) = std::env::var_os(key) {
+            let dir = PathBuf::from(dir).join(SUB);
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// Loads the model from the first of [`folders`] that has one.
+pub(crate) fn load() -> Result<Model, (PathBuf, String)> {
+    let folders = folders();
+    let Some(folder) = folders.iter().find(|f| f.join("body.obj").is_file()) else {
+        return Err((folders[0].clone(), "no body.obj".into()));
+    };
+    load_from(folder).map_err(|err| (folder.clone(), err))
+}
+
+fn kind_of(name: &str) -> Kind {
+    match name {
+        "trigger" => Kind::Trigger,
+        "lgrip" | "rgrip" => Kind::Grip,
+        "trackpad" => Kind::Trackpad,
+        "trackpad_touch" => Kind::Touch,
+        "button" => Kind::Menu,
+        "sys_button" => Kind::System,
+        // Guess: SteamVR shows these two only for a scroll-wheel binding, the plain trackpad
+        // otherwise; drawn together they would fight the trackpad.
+        "scroll_wheel" | "trackpad_scroll_cut" => Kind::Hidden,
+        _ => Kind::Static,
+    }
+}
+
+fn load_from(folder: &Path) -> Result<Model, String> {
+    let mut objs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("obj")))
+        .collect();
+    objs.sort();
+    let mut textures: Vec<(String, Image)> = Vec::new();
+    let mut parts = Vec::new();
+    for path in &objs {
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let kind = kind_of(&name);
+        if kind == Kind::Hidden {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let obj = parse_obj(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut meshes = Vec::new();
+        for (material, corners) in obj.groups {
+            if corners.is_empty() {
+                continue;
+            }
+            let file = texture_for(folder, &obj.mtllibs, material.as_deref(), &name)?;
+            let texture = match textures.iter().position(|(f, _)| *f == file) {
+                Some(i) => i,
+                None => {
+                    let bytes = std::fs::read(folder.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+                    let (w, h, rgba) = horizon_client_render::hud::decode_bytes(&bytes)
+                        .map_err(|e| format!("{file}: {e}"))?;
+                    if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+                        return Err(format!("{file}: empty image"));
+                    }
+                    textures.push((file, Image { levels: mips(w, h, rgba) }));
+                    textures.len() - 1
+                }
+            };
+            meshes.push(Mesh { corners, texture });
+        }
+        if meshes.is_empty() {
+            // SteamVR's pose-only components (`tip`, `base`, `handgrip`) have no faces.
+            continue;
+        }
+        let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for (p, _, _) in meshes.iter().flat_map(|m| &m.corners) {
+            for i in 0..3 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        parts.push(Part { kind, meshes, min, max });
+    }
+    if !parts.iter().any(|p| p.kind == Kind::Static) {
+        return Err("no body".into());
+    }
+    let (grip_origin, grip_axes) = handgrip(folder);
+    let pad = parts.iter().find(|p| p.kind == Kind::Trackpad).map(pad_face);
+    Ok(Model {
+        parts,
+        textures: textures.into_iter().map(|(_, i)| i).collect(),
+        grip_origin,
+        grip_axes,
+        pad,
+        folder: folder.to_path_buf(),
+    })
+}
+
+/// The texture file of a material: its `map_Kd` in the OBJ's `.mtl`, else `<component>.png`,
+/// else the folder's only colour texture (SteamVR's `onepointfive_texture.png`; not `*_spec`).
+fn texture_for(folder: &Path, mtllibs: &[String], material: Option<&str>, name: &str) -> Result<String, String> {
+    for lib in mtllibs {
+        let Ok(text) = std::fs::read_to_string(folder.join(lib)) else { continue };
+        let mut current: Option<&str> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(m) = line.strip_prefix("newmtl ") {
+                current = Some(m.trim());
+            } else if let Some(file) = line.strip_prefix("map_Kd ")
+                && (material.is_none() || current == material)
+            {
+                // The file name is the last word (options such as `-s` come before it).
+                let file = file.split_whitespace().last().unwrap_or_default();
+                let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                if folder.join(file).is_file() {
+                    return Ok(file.to_string());
+                }
+            }
+        }
+    }
+    let own = format!("{name}.png");
+    if folder.join(&own).is_file() {
+        return Ok(own);
+    }
+    let mut pngs: Vec<String> = std::fs::read_dir(folder)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|f| f.to_ascii_lowercase().ends_with(".png") && !f.to_ascii_lowercase().contains("spec"))
+        .collect();
+    pngs.sort();
+    pngs.into_iter().next().ok_or_else(|| format!("{name}: no texture"))
+}
+
+/// SteamVR's `handgrip` component (`component_local`'s `origin` and `rotate_xyz`, degrees) from
+/// the folder's JSON, else Guess: what the Vive wand's `vive_controller.json` is remembered to
+/// give it, 15 degrees about x at (0, -0.015, 0.097). Guess too: OpenXR's grip pose (the Quest's
+/// here) is SteamVR's `handgrip`, so the model sits in the hand as on a Vive.
+fn handgrip(folder: &Path) -> ([f32; 3], [[f32; 3]; 3]) {
+    let mut origin = [0.0, -0.015, 0.097];
+    let mut rotate = [15.0f32, 0.0, 0.0];
+    let jsons = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")));
+    'files: for path in jsons {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let local = &json["components"]["handgrip"]["component_local"];
+        let three = |v: &serde_json::Value| -> Option<[f32; 3]> {
+            let a = v.as_array()?;
+            Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32])
+        };
+        if let Some(o) = three(&local["origin"]) {
+            origin = o;
+            rotate = three(&local["rotate_xyz"]).unwrap_or([0.0; 3]);
+            log::info!("Starling VR: Vive controller grip from {}", path.display());
+            break 'files;
+        }
+    }
+    let [rx, ry, rz] = rotate.map(f32::to_radians);
+    // Guess: x, then y, then z (R = Rz Ry Rx); only x is expected to be set.
+    let rot_x = |v: [f32; 3]| {
+        let (s, c) = rx.sin_cos();
+        [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]]
+    };
+    let rot_y = |v: [f32; 3]| {
+        let (s, c) = ry.sin_cos();
+        [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
+    };
+    let rot_z = |v: [f32; 3]| {
+        let (s, c) = rz.sin_cos();
+        [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
+    };
+    let axis = |v: [f32; 3]| rot_z(rot_y(rot_x(v)));
+    (origin, [axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0])])
+}
+
+/// The trackpad's top centre, its up normal (the mean of its upward faces' normals) and radius.
+fn pad_face(part: &Part) -> ([f32; 3], [f32; 3], f32) {
+    let mut n = [0.0f32; 3];
+    for (_, nn, _) in part.meshes.iter().flat_map(|m| &m.corners) {
+        if nn[1] > 0.3 {
+            n = add(n, *nn);
+        }
+    }
+    let up = if dot(n, n) > 1e-6 { normalize(n) } else { [0.0, 1.0, 0.0] };
+    let centre = scale(add(part.min, part.max), 0.5);
+    let top = part
+        .meshes
+        .iter()
+        .flat_map(|m| &m.corners)
+        .map(|(p, _, _)| dot(sub(*p, centre), up))
+        .fold(f32::MIN, f32::max);
+    let radius = ((part.max[0] - part.min[0]) * 0.5).max(0.001);
+    (add(centre, scale(up, top)), up, radius)
+}
+
+/// The trigger's full swing, radians. Guess (about the Vive trigger's travel).
+const TRIGGER_SWING: f32 = 15.0 * std::f32::consts::PI / 180.0;
+/// How far the grips squeeze in, metres. Guess.
+const GRIP_IN: f32 = 0.0015;
+/// How far the pad and the buttons sink when pressed, metres. Guess.
+const PRESS: f32 = 0.001;
+/// What the touch highlight lights in (linear), when there is no `trackpad_touch` mesh.
+const LIT: [f32; 3] = [0.2, 0.5, 1.0];
+
+impl Model {
+    /// The controller as `input` has it now, in the grip pose's frame.
+    pub(crate) fn pose(&self, input: &PadInput) -> Posed {
+        let mut batches: Vec<Vec<TexCorner>> = (0..self.textures.len()).map(|_| Vec::new()).collect();
+        let mut flat = Vec::new();
+        let (pad_centre, up, pad_r) = self.pad.unwrap_or(([0.0; 3], [0.0, 1.0, 0.0], 0.02));
+        let pressed = if input.stick_click { scale(up, -PRESS) } else { [0.0; 3] };
+        let [sx, sy] = input.stick;
+        let tilt = (sx * sx + sy * sy).sqrt();
+        let touched = tilt > 0.08 || input.stick_click;
+        // The pad's own axes: right (the model's x, flattened onto the pad), forward (stick y).
+        let right = normalize(sub([1.0, 0.0, 0.0], scale(up, up[0])));
+        let forward = cross(up, right);
+        let k = if tilt > 1.0 { 1.0 / tilt } else { 1.0 };
+        let touch_at = |reach: f32| add(add(pad_centre, scale(right, sx * k * reach)), scale(forward, sy * k * reach));
+        let has_touch = self.parts.iter().any(|p| p.kind == Kind::Touch);
+        for part in &self.parts {
+            // The part's motion: a turn about x through `pivot`, then a shift.
+            let (mut angle, mut pivot, mut shift) = (0.0f32, [0.0; 3], [0.0; 3]);
+            match part.kind {
+                Kind::Static | Kind::Hidden => {}
+                Kind::Trigger => {
+                    // Guess: the hinge is the trigger's top front edge (its highest y, its
+                    // frontmost -z); a pull swings its foot back (+z) towards the handle.
+                    pivot = [0.0, part.max[1], part.min[2]];
+                    angle = -TRIGGER_SWING * input.trigger.clamp(0.0, 1.0);
+                }
+                Kind::Grip => {
+                    let centre_x = (part.min[0] + part.max[0]) * 0.5;
+                    shift = [-centre_x.signum() * GRIP_IN * input.squeeze.clamp(0.0, 1.0), 0.0, 0.0];
+                }
+                Kind::Trackpad => shift = pressed,
+                Kind::Touch => {
+                    if !touched {
+                        continue;
+                    }
+                    let centre = scale(add(part.min, part.max), 0.5);
+                    let half = (part.max[0] - part.min[0]) * 0.5;
+                    let target = touch_at((pad_r - half).max(0.0));
+                    let mut d = sub(target, centre);
+                    // Only along the pad: the dot keeps its own height over it.
+                    d = sub(d, scale(up, dot(d, up)));
+                    shift = add(d, pressed);
+                }
+                Kind::Menu => {
+                    if input.secondary {
+                        shift = scale(up, -PRESS);
+                    }
+                }
+                Kind::System => {
+                    if input.primary || input.menu {
+                        shift = scale(up, -PRESS);
+                    }
+                }
+            }
+            let (s, c) = angle.sin_cos();
+            let turn = |v: [f32; 3]| [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]];
+            for mesh in &part.meshes {
+                let out = &mut batches[mesh.texture];
+                out.reserve(mesh.corners.len());
+                for (p, n, uv) in &mesh.corners {
+                    let p = add(add(turn(sub(*p, pivot)), pivot), shift);
+                    out.push((self.to_grip(p), self.dir_to_grip(turn(*n)), *uv));
+                }
+            }
+        }
+        if !has_touch && touched && self.pad.is_some() {
+            // A highlight disc where the stick points, just over the pad.
+            let centre = add(add(touch_at(pad_r * 0.75), pressed), scale(up, 0.0004));
+            let r = pad_r * 0.22;
+            let n = self.dir_to_grip(up);
+            const SEGMENTS: usize = 16;
+            for i in 0..SEGMENTS {
+                let at = |i: usize| {
+                    let (s, c) = (i as f32 / SEGMENTS as f32 * std::f32::consts::TAU).sin_cos();
+                    add(centre, add(scale(right, c * r), scale(forward, s * r)))
+                };
+                for p in [centre, at(i + 1), at(i)] {
+                    flat.push((vec(self.to_grip(p)), vec(n), LIT));
+                }
+            }
+        }
+        Posed { batches, flat }
+    }
+
+    /// A point of the model's frame in the grip's.
+    fn to_grip(&self, p: [f32; 3]) -> [f32; 3] {
+        self.dir_to_grip(sub(p, self.grip_origin))
+    }
+
+    fn dir_to_grip(&self, d: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = self.grip_axes;
+        [dot(d, x), dot(d, y), dot(d, z)]
+    }
+}
+
+/// An OBJ's triangles by material, and its material libraries.
+struct Obj {
+    mtllibs: Vec<String>,
+    groups: Vec<(Option<String>, Vec<TexCorner>)>,
+}
+
+/// Reads `v`, `vt`, `vn`, `f` (quads and polygons fanned into triangles; 1-based or negative
+/// indices; `v`, `v/vt`, `v//vn`, `v/vt/vn`), `usemtl` and `mtllib`. A face with no normals
+/// gets its own; `vt` is flipped to a top-left origin. Guess: SteamVR's OBJs have OBJ's usual
+/// bottom-left texture origin.
+fn parse_obj(text: &str) -> Result<Obj, String> {
+    let (mut v, mut vt, mut vn) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<[f32; 3]>::new());
+    let mut obj = Obj { mtllibs: Vec::new(), groups: vec![(None, Vec::new())] };
+    let floats = |words: &mut std::str::SplitWhitespace<'_>, n: usize| -> Result<Vec<f32>, String> {
+        let out: Vec<f32> = words.take(n).map(|w| w.parse::<f32>().map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+        if out.len() < n.min(2) {
+            return Err("short line".into());
+        }
+        Ok(out)
+    };
+    let index = |word: &str, len: usize| -> Result<Option<usize>, String> {
+        if word.is_empty() {
+            return Ok(None);
+        }
+        let i: i64 = word.parse().map_err(|_| format!("bad index {word}"))?;
+        let i = if i < 0 { len as i64 + i } else { i - 1 };
+        if i < 0 || i as usize >= len {
+            return Err(format!("index {word} out of range"));
+        }
+        Ok(Some(i as usize))
+    };
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(tag) = words.next() else { continue };
+        let at = |e: String| format!("line {}: {e}", number + 1);
+        match tag {
+            "v" => {
+                let f = floats(&mut words, 3).map_err(at)?;
+                v.push([f[0], f[1], *f.get(2).unwrap_or(&0.0)]);
+            }
+            "vt" => {
+                let f = floats(&mut words, 2).map_err(at)?;
+                vt.push([f[0], 1.0 - f[1]]);
+            }
+            "vn" => {
+                let f = floats(&mut words, 3).map_err(at)?;
+                vn.push(normalize([f[0], f[1], *f.get(2).unwrap_or(&0.0)]));
+            }
+            "mtllib" => obj.mtllibs.extend(words.map(str::to_string)),
+            "usemtl" => obj.groups.push((words.next().map(str::to_string), Vec::new())),
+            "f" => {
+                let mut face = Vec::new();
+                for word in words {
+                    let mut it = word.split('/');
+                    let p = index(it.next().unwrap_or_default(), v.len()).map_err(at)?.ok_or_else(|| at("no position".into()))?;
+                    let t = index(it.next().unwrap_or_default(), vt.len()).map_err(at)?;
+                    let n = index(it.next().unwrap_or_default(), vn.len()).map_err(at)?;
+                    face.push((v[p], n.map(|n| vn[n]), t.map_or([0.0; 2], |t| vt[t])));
+                }
+                if face.len() < 3 {
+                    continue;
+                }
+                let own = normalize(cross(sub(face[1].0, face[0].0), sub(face[2].0, face[0].0)));
+                let out = &mut obj.groups.last_mut().expect("a group").1;
+                for i in 1..face.len() - 1 {
+                    for c in [face[0], face[i], face[i + 1]] {
+                        out.push((c.0, c.1.unwrap_or(own), c.2));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(obj)
+}
+
+/// `rgba`'s mip chain (2x2 box filter, sRGB values averaged as they are), largest first.
+fn mips(w: u32, h: u32, rgba: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut levels = vec![(w, h, rgba)];
+    loop {
+        let (w, h, src) = levels.last().expect("a level");
+        let (w, h) = (*w, *h);
+        if w == 1 && h == 1 {
+            break;
+        }
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                for ch in 0..4 {
+                    let mut sum = 0u32;
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let sx = (x * 2 + dx).min(w - 1);
+                        let sy = (y * 2 + dy).min(h - 1);
+                        sum += u32::from(src[((sy * w + sx) * 4 + ch) as usize]);
+                    }
+                    out[((y * nw + x) * 4 + ch) as usize] = (sum / 4) as u8;
+                }
+            }
+        }
+        levels.push((nw, nh, out));
+    }
+    levels
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt();
+    if l > 1e-9 { scale(a, 1.0 / l) } else { [0.0, 1.0, 0.0] }
+}
+
+fn vec(a: [f32; 3]) -> crate::math::Vec3 {
+    crate::math::Vec3 { x: a[0], y: a[1], z: a[2] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quads_and_polygons_fan_into_triangles() {
+        let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0.5 1.5 0\nvt 0 0\nvn 0 0 1\nf 1/1/1 2/1/1 3/1/1 4/1/1\nf -5//1 -4//1 -3//1 -2//1 -1//1\n";
+        let obj = parse_obj(text).unwrap();
+        let corners: usize = obj.groups.iter().map(|g| g.1.len()).sum();
+        assert_eq!(corners, (2 + 3) * 3);
+        assert_eq!(obj.groups[0].1[0].2, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn mips_end_at_one_texel() {
+        let levels = mips(5, 3, vec![255; 5 * 3 * 4]);
+        assert_eq!(levels.last().map(|l| (l.0, l.1)), Some((1, 1)));
+        assert!(levels.iter().all(|l| l.2.len() == (l.0 * l.1 * 4) as usize));
+    }
+}

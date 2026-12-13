@@ -17,6 +17,7 @@ mod hands;
 mod input;
 mod math;
 mod models;
+mod vive;
 mod wand;
 
 use std::ffi::{CStr, CString, c_void};
