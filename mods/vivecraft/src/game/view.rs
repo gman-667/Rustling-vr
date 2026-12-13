@@ -98,6 +98,13 @@ impl Game<'_> {
 /// `physicalKeyboard`): it has no overlay quad of its own.
 static PHYSICAL_KEYBOARD_SHOWN: AtomicBool = AtomicBool::new(false);
 
+/// The physical keyboard showing (last frame): Vivecraft's keyboard action set (its triggers
+/// and grips) is on as with the flat keyboard (`KeyboardHandler.Showing`), which has the
+/// overlay quad instead (`mcvr::radial_quad`).
+pub(in crate::game) fn vivecraft_physical_keyboard_shown() -> bool {
+    PHYSICAL_KEYBOARD_SHOWN.load(Ordering::Relaxed)
+}
+
 /// The physical keyboard as `radial.rs` hands it over for a frame.
 pub(in crate::game) struct PhysicalKeyboardFrame {
     /// `PhysicalKeyboard.render`'s boxes and labels, in the keyboard's space.

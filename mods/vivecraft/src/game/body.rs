@@ -315,54 +315,6 @@ fn player_no_collision(g: &Game<'_>, bounds: Aabb) -> bool {
     collisions::no_collision_with_context(&mut scene, bounds, player_collision_context(g))
 }
 
-/// Starling VR (temporary): where the local player's `on_ground` was seen at each step of a
-/// tick, to find what leaves it false while standing; logged twice a second in VR.
-struct GroundTrace {
-    /// The last step that turned it from true to false, and when.
-    last_false: Option<(&'static str, Instant)>,
-    /// `on_ground` after the last step seen.
-    last: Option<bool>,
-    /// This tick's steps: (step, on_ground after it).
-    steps: Vec<(&'static str, bool)>,
-    logged: Option<Instant>,
-}
-
-static GROUND_TRACE: Mutex<GroundTrace> = Mutex::new(GroundTrace {
-    last_false: None,
-    last: None,
-    steps: Vec::new(),
-    logged: None,
-});
-
-/// Starling VR (temporary): `on_ground` after `step` of the tick (see `GroundTrace`).
-pub(in crate::game) fn vivecraft_ground_trace(step: &'static str, on_ground: Option<bool>) {
-    let Some(on_ground) = on_ground else {
-        return;
-    };
-    let mut t = GROUND_TRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if t.last == Some(true) && !on_ground {
-        t.last_false = Some((step, Instant::now()));
-    }
-    t.last = Some(on_ground);
-    if t.steps.len() < 16 {
-        t.steps.push((step, on_ground));
-    }
-    // The tick ends after the player's move (`net_tick`).
-    if step == "after move" {
-        let steps = std::mem::take(&mut t.steps);
-        if horizon_xr::head_look().is_some()
-            && t.logged.is_none_or(|l| l.elapsed() >= std::time::Duration::from_millis(500))
-        {
-            t.logged = Some(Instant::now());
-            log::info!(
-                "Starling VR: on ground: {:?}; last set false by {:?}",
-                steps,
-                t.last_false.map(|(s, at)| (s, at.elapsed().as_millis())),
-            );
-        }
-    }
-}
-
 impl Game<'_> {
     /// From the `room` mixin: the game's own roomscale move does nothing with Vivecraft in;
     /// `vivecraft_move_in_room` (from the `tick` mixin, just before) moves the player instead.
@@ -1139,9 +1091,7 @@ impl Game<'_> {
         // (from `base`), as the VR layer draws the hands, `eye + rotY(yaw)(p - anchor)`.
         // At `worldScale`, as the VR layer draws it.
         // `VRPlayer.tick`: `doPlayerMoveInRoom`, then the trackers.
-        vivecraft_ground_trace("tick start (since the move)", self.player.as_ref().map(|p| p.ground.on_ground));
         self.vivecraft_move_in_room(&settings, state.jump.isjumping(), state.climb.is_grabbing_ladder());
-        vivecraft_ground_trace("room move", self.player.as_ref().map(|p| p.ground.on_ground));
 
         let climb_world_pre = self.eye_position().map(|eye| {
             let b = base.as_dvec3();
@@ -1215,7 +1165,6 @@ impl Game<'_> {
             }
             _ => climb.reset(&mut w),
         }
-        vivecraft_ground_trace("climb tracker", w.player().map(|p| p.ground.on_ground));
 
         // `VRPlayer.tick`: each tracker's idleTick, then doProcess when active, else reset.
         let climbey_grabbing = climb.is_climbey_climb_equipped(&w) && climb.is_grabbing_ladder();
@@ -1225,7 +1174,6 @@ impl Game<'_> {
         } else {
             jump.reset();
         }
-        vivecraft_ground_trace("jump tracker", w.player().map(|p| p.ground.on_ground));
         if run.is_active(&w, &settings) {
             run.do_process(&w, &world_pre);
         } else {
@@ -1245,7 +1193,6 @@ impl Game<'_> {
         } else {
             crawl.reset(&mut w);
         }
-        vivecraft_ground_trace("run/sneak/swim/crawl", w.player().map(|p| p.ground.on_ground));
         let screen_open = w.screen_is_open();
         let climbey_climb = climb.is_climbey_climb(&w, &settings);
         let climbey_grab_down = [w.climbey_grab_down(0), w.climbey_grab_down(1)];

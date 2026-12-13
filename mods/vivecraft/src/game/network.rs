@@ -350,11 +350,6 @@ impl Game<'_> {
     /// `NetworkHelper.sendVRPlayerPositions`, `Minecraft.tick`'s teleport warning,
     /// `LocalPlayer.sendPosition`'s TELEPORT).
     pub(in crate::game) fn vivecraft_network_tick(&mut self) {
-        // Starling VR (temporary): `on_ground` once the player moved (body.rs's `GroundTrace`).
-        super::fnr_vivecraft_body::vivecraft_ground_trace(
-            "after move",
-            self.player.as_ref().map(|p| p.ground.on_ground),
-        );
         if self.remote.is_none() {
             self.vivecraft_local_tick();
         } else {

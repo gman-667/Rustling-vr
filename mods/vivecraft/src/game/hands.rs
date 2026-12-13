@@ -566,7 +566,7 @@ impl Game<'_> {
         mob: Option<(usize, f64, [f64; 3])>,
         strict: bool,
     ) -> bool {
-        if self.remote.is_none() || self.spectator() {
+        if self.spectator() {
             return false;
         }
         if hand == InteractionHand::OffHand && strict && !self.vr_hands_main_passes() {
@@ -578,8 +578,15 @@ impl Game<'_> {
             self.offhand.clone(),
         );
         let using = self.using.is_some();
+        // Single player has no connection: the window's own `startUseItem` (the right click's
+        // local path, `use_with_hand`), at the same target (it returned here before, so touch
+        // interaction, the swing's use and the bow/food uses did nothing in single player).
         self.vr_hands_targeted(block, mob, |g| {
-            g.remote_use(mod_api::InteractionAttempt::Press);
+            if g.remote.is_some() {
+                g.remote_use(mod_api::InteractionAttempt::Press);
+            } else if let Err(e) = g.use_with_hand() {
+                log::warn!("Starling VR: local use: {e}");
+            }
         });
         // Guess: the click was consumed if a hand swung, a use started, or a hand changed.
         self.swings_started != before.0
@@ -992,8 +999,13 @@ impl InteractGame for VrGame<'_, '_> {
         }
     }
     fn swap_item_with_offhand(&mut self) {
-        // key.swapOffhand's path: the packet goes out with the next tick's input.
-        self.game.remote_swap_pressed();
+        // key.swapOffhand's path: the packet goes out with the next tick's input; single
+        // player (no connection) swaps as the F key does there.
+        if self.game.remote.is_some() {
+            self.game.remote_swap_pressed();
+        } else {
+            self.game.own_swap_hands();
+        }
     }
     fn interact_at(&mut self, hit: &EntityHitResult<u32>, hand: InteractionHand) -> bool {
         // Guess: interactAt and interact both, as the game's use on an entity does.
@@ -1166,7 +1178,13 @@ impl BackpackGame for VrGame<'_, '_> {
         }
     }
     fn swap_item_with_offhand(&mut self) {
-        self.game.remote_swap_pressed();
+        // Single player has no connection (`remote_swap_pressed` would do nothing): the
+        // integrated server's SWAP_ITEM_WITH_OFFHAND, as the F key's.
+        if self.game.remote.is_some() {
+            self.game.remote_swap_pressed();
+        } else {
+            self.game.own_swap_hands();
+        }
     }
     fn trigger_haptic_pulse(&mut self, controller: usize, duration: i32) {
         super::fnr_vivecraft_trackers::vivecraft_haptic_pulse(controller, duration);

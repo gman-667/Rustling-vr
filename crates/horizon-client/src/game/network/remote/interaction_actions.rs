@@ -29,13 +29,6 @@ impl Game<'_> {
     /// packet), and a break already running on the same block goes on instead of restarting
     /// (`isDestroying && sameDestroyTarget`).
     pub(in crate::game) fn remote_start_destroy_block(&mut self) -> bool {
-        #[cfg(feature = "xr")]
-        log::info!(
-            "Starling VR: startDestroyBlock (hand swing) pick {:?} destroying {:?} running {}",
-            self.pick().map(|h| h.pos),
-            self.remote.as_ref().and_then(|r| r.destroying.map(|(p, _, d)| (p, d))),
-            self.remote_is_destroying(),
-        );
         self.with_interaction_swing_scope(|game| {
             if game.pick().is_none() || game.spectator() {
                 return false;
@@ -97,14 +90,6 @@ impl Game<'_> {
         self.with_interaction_swing_scope(|game| game.remote_use_inner(attempt));
     }
     fn remote_start_attack_inner(&mut self) -> bool {
-        #[cfg(feature = "xr")]
-        log::info!(
-            "Starling VR: attack pressed: miss {} busy {} pick {:?} entity {}",
-            self.clicks.miss_time,
-            self.hands_busy(),
-            self.pick().map(|h| h.pos),
-            self.entity_targeted(),
-        );
         if self.clicks.miss_time > 0 || self.hands_busy() {
             return false;
         }
@@ -218,42 +203,10 @@ impl Game<'_> {
         self.remote_swing_packet();
         instant
     }
-    #[track_caller]
     pub(in crate::game) fn remote_start_attack(&mut self) -> bool {
-        // Starling VR (temporary): who starts each attack (the click queue's tick in
-        // remote/mod.rs, a VR mod's hands, the touch controls).
-        #[cfg(feature = "xr")]
-        log::info!(
-            "Starling VR: attack start from {}",
-            std::panic::Location::caller()
-        );
         self.with_interaction_swing_scope(Game::remote_start_attack_inner)
     }
     fn remote_continue_attack_inner(&mut self, down: bool) {
-        // Starling VR: a held attack traced twice a second (block breaking on the headset).
-        #[cfg(feature = "xr")]
-        if down {
-            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
-                *last = Some(std::time::Instant::now());
-                let pick = self.pick();
-                let per_tick = pick.as_ref().map(|h| h.pos).map(|p| self.destroy_progress(p));
-                log::info!(
-                    "Starling VR: attack held: miss {} using {} entity {} pick {:?} restricted {:?} mining {} per tick {:?} destroying {:?} delay {:?} on ground {}",
-                    self.clicks.miss_time,
-                    self.using.is_some(),
-                    self.entity_targeted(),
-                    pick.as_ref().map(|h| h.pos),
-                    pick.as_ref().map(|h| self.remote_break_restricted(h.pos)),
-                    self.mining.is_some(),
-                    per_tick,
-                    self.remote.as_ref().and_then(|r| r.destroying.map(|(p, _, d)| (p, d))),
-                    self.remote.as_ref().map(|r| r.destroy_delay),
-                    self.player.as_ref().is_none_or(|p| p.ground.on_ground),
-                );
-            }
-        }
         if !down {
             self.clicks.miss_time = 0;
         }

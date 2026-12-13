@@ -254,7 +254,11 @@ impl Extension for Vivecraft {
         // So does the Climb Claws grab (`keyClimbeyGrab`, the contextual set) while enabled.
         // On a screen only the overlay counts (the trackers' last tick may be stale there, and
         // the VR layer keeps the menu's left click off while it is up).
+        // The physical keyboard (Vivecraft's default) has no quad, but the same action set
+        // (`KeyboardHandler.Showing` adds `/actions/keyboard`): its key presses didn't also
+        // attack.
         mcvr::radial_quad().is_some()
+            || super::fnr_vivecraft_view::vivecraft_physical_keyboard_shown()
             || (self.ingame
                 && (super::fnr_vivecraft_hands::vivecraft_interact_owns(0)
                     || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(0)))

@@ -568,6 +568,7 @@ impl Game<'_> {
         // Vivecraft controller `c`'s trigger is someone else's (radial menu, interact, claws).
         let taken = |c: usize| {
             mcvr::radial_quad().is_some()
+                || super::fnr_vivecraft_view::vivecraft_physical_keyboard_shown()
                 || super::fnr_vivecraft_hands::vivecraft_interact_owns(c)
                 || super::fnr_vivecraft_body::vivecraft_climbey_grab_owns(c)
         };

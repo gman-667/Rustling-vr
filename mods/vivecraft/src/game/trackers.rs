@@ -33,10 +33,5 @@ impl Game<'_> {
         self.vivecraft_hands_tick();
         // `LocalPlayer.moveRelative`/`move`'s VR walk, just before the player moves.
         self.vivecraft_movement_tick();
-        // Starling VR (temporary): body.rs's `GroundTrace`.
-        super::fnr_vivecraft_body::vivecraft_ground_trace(
-            "trackers end",
-            self.player.as_ref().map(|p| p.ground.on_ground),
-        );
     }
 }

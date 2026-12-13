@@ -279,7 +279,7 @@ impl Game<'_> {
 
         // KeyboardHandler: the physical keyboard (`physicalKeyboard`, Vivecraft's default) in
         // the world (view.rs), or the flat one (`GuiKeyboard`) on the overlay quad.
-        let mut kb_settings = settings.clone();
+        let mut kb_settings = settings;
         let physical = kb_settings.physical_keyboard;
         let (gui_pos_room, gui_rotation_room, gui_scale) =
             super::fnr_vivecraft_xr::vivecraft_gui_place();
@@ -654,6 +654,17 @@ impl Game<'_> {
         }
         if name.starts_with("vivecraft.") {
             log::info!("Vivecraft: radial menu: {name} is not hooked up yet");
+            return;
+        }
+        // key.chat (T) and key.command (/) are not gameplay mappings to the game's
+        // `click_mapping` (multiplayer), which refused them (run11.log: "key.chat:
+        // NotGameplay"): their click opens the chat screen, as vanilla's `handleKeybinds` does
+        // (`openChatScreen("")` / `openChatScreen("/")`).
+        if matches!(name, "key.chat" | "key.command") {
+            let prefix = if name == "key.command" { "/" } else { "" };
+            if let Err(e) = self.open_chat(prefix) {
+                log::warn!("Vivecraft: radial menu: {name}: {e}");
+            }
             return;
         }
         if let Err(e) = self.click_mapping(name) {

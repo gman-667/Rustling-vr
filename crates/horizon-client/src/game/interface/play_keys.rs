@@ -305,7 +305,8 @@ impl Game<'_> {
     /// (`player_swap_hands`), and may stop it or change what each hand gets.
     /// Then setItemInHand for the off hand, then the main hand. The stacks are
     /// copied only for a listener: `heard` holds the old main and off hands.
-    fn own_swap_hands(&mut self) {
+    /// Also a VR mod's (Vivecraft's backpack and interact trackers in single player).
+    pub(in crate::game) fn own_swap_hands(&mut self) {
         if self.spectator() {
             return;
         }
