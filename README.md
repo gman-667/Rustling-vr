@@ -1,3 +1,9 @@
+> **Rustling VR** is an unofficial fork of [Starling](https://github.com/starling-client/starling) for
+> Meta Quest, with a Rust port of [Vivecraft](https://github.com/jrbudda/Vivecraft_118) (LGPL-3.0,
+> see `mods/vivecraft/COPYING.md`) on the `vivecraft-hnmod` branch. It is not made or endorsed by the
+> Starling project. The VR APK builds on GitHub Actions (`.github/workflows/vr.yml`); the rest of this
+> README is Starling's.
+
 <p align="center">
   <img src="https://img.shields.io/badge/Minecraft-Java%2026.3-5D9C3F" alt="Minecraft Java 26.3">
   <img src="https://img.shields.io/badge/Rust-stable-B7410E?logo=rust&logoColor=white" alt="Rust">
