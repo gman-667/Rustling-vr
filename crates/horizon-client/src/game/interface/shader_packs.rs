@@ -751,7 +751,12 @@ impl Game<'_> {
                         &Self::shader_packs_dir().join(name),
                     ) =>
             {
-                chosen.min(horizon_client::graphics::auto_shader_scale())
+                // Starling VR: the headset's eyes are already the runtime's recommended size
+                // (a Quest 3's 1680x1760, below a phone's screen) and seen magnified, where
+                // Auto's phone cap (40% on a Quest 3) is a blur. Guess: 70% there.
+                let cap = horizon_client::graphics::auto_shader_scale();
+                let cap = if horizon_client_render::xr_bridge::active() { cap.max(0.7) } else { cap };
+                chosen.min(cap)
             }
             _ => chosen,
         }
